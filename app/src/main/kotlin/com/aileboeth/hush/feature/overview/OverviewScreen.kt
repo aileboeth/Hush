@@ -145,6 +145,7 @@ fun OverviewScreen(
     onOpenStatusPopover: () -> Unit,
     onOpenActivation: () -> Unit,
     onReconnect: () -> Unit,
+    onRunRulesNow: () -> Unit = {},
     onOpenActivitySheet: () -> Unit,
     onNavigateAppsFilter: (AppFilterMode) -> Unit,
     onNavigateCustomGroup: (String) -> Unit,
@@ -425,6 +426,20 @@ fun OverviewScreen(
                                 height = 44.dp,
                             )
                         }
+                    }
+
+                    if (isOnline) {
+                        if (mem.memTotalKb > 0L) {
+                            Spacer(Modifier.height(14.dp))
+                        }
+                        ApplePillButton(
+                            text = if (uiState.isGlobalActionBusy) "正在按规则清理…" else "按规则一键清理",
+                            onClick = onRunRulesNow,
+                            enabled = !uiState.isGlobalActionBusy,
+                            icon = HushIcons.Bolt,
+                            height = 44.dp,
+                            modifier = Modifier.fillMaxWidth(),
+                        )
                     }
 
                     Spacer(Modifier.height(14.dp))

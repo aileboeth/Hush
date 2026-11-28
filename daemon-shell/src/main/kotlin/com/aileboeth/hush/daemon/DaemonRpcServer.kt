@@ -248,6 +248,19 @@ class DaemonRpcServer(
                     )
                 }
 
+                HushProtocol.METHOD_RUN_RULES_NOW -> {
+                    val res = engine.manualRunRulesNow()
+                    res.fold(
+                        onSuccess = { r ->
+                            mapOf(
+                                "ok" to true,
+                                "data" to HushProtocol.encodeRuleCleanupResult(r),
+                            )
+                        },
+                        onFailure = { err -> mapOf("ok" to false, "error" to (err.message ?: "按规则清理失败")) },
+                    )
+                }
+
                 HushProtocol.METHOD_SET_RESTRICTION -> {
                     val pkg = params.str("packageName")
                     val userId = params.intVal("userId", 0)

@@ -45,7 +45,53 @@
                 <action android:name="android.intent.action.MAIN" />
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
+            <meta-data
+                android:name="android.app.shortcuts"
+                android:resource="@xml/shortcuts" />
         </activity>
+
+        <activity
+            android:name="com.aileboeth.hush.widget.QuickCleanShortcutActivity"
+            android:exported="true"
+            android:theme="@android:style/Theme.NoDisplay"
+            android:excludeFromRecents="true"
+            android:taskAffinity=""
+            android:launchMode="singleInstance" />
+
+        <receiver
+            android:name="com.aileboeth.hush.widget.HushQuickCleanWidgetProvider"
+            android:exported="true"
+            android:label="Hush 精简清理">
+            <intent-filter>
+                <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />
+            </intent-filter>
+            <meta-data
+                android:name="android.appwidget.provider"
+                android:resource="@xml/widget_hush_compact_info" />
+        </receiver>
+
+        <receiver
+            android:name="com.aileboeth.hush.widget.HushPanelWidgetProvider"
+            android:exported="true"
+            android:label="Hush 内存面板">
+            <intent-filter>
+                <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />
+            </intent-filter>
+            <meta-data
+                android:name="android.appwidget.provider"
+                android:resource="@xml/widget_hush_panel_info" />
+        </receiver>
+
+        <service
+            android:name="com.aileboeth.hush.widget.HushCleanTileService"
+            android:exported="true"
+            android:icon="@drawable/ic_tile_hush_clean"
+            android:label="@string/tile_hush_clean_label"
+            android:permission="android.permission.BIND_QUICK_SETTINGS_TILE">
+            <intent-filter>
+                <action android:name="android.service.quicksettings.action.QS_TILE" />
+            </intent-filter>
+        </service>
 
         <receiver
             android:name="com.aileboeth.hush.bootstrap.PairingNotificationReceiver"

@@ -304,6 +304,7 @@ fun HushRoot(
                                     onCycleTheme = { store.cycleThemePreference() },
                                     onOpenActivation = { store.openActivationSheet() },
                                     onReconnect = { store.reconnectManual() },
+                                    onRunRulesNow = { store.runRulesNow() },
                                     onOpenActivitySheet = { store.openActivitySheet() },
                                     onNavigateAppsFilter = { store.navigateToAppsWithFilter(it) },
                                     onNavigateCustomGroup = { store.navigateToAppsWithCustomGroup(it) },
@@ -346,6 +347,7 @@ fun HushRoot(
                                 HushTab.POLICIES -> PoliciesScreen(
                                     uiState = uiState,
                                     onUpdatePolicy = { cfg, imm -> store.updatePolicy(cfg, imm) },
+                                    onRunRulesNow = { store.runRulesNow() },
                                     onOpenActivitySheet = { store.openActivitySheet() },
                                     onRestoreAllRestrictions = { store.restoreAllRestrictions() },
                                     onOpenActivation = { store.openActivationSheet() },
@@ -354,6 +356,7 @@ fun HushRoot(
                                     onOpenUpdateDialog = { store.openUpdateDialog() },
                                     onOpenDisclaimer = { store.openDisclaimerDialog() },
                                     onOpenDiagnostics = { store.openDiagnosticsSheet() },
+                                    onNotice = { store.notify(it) },
                                     listState = policiesListState,
                                 )
                             }

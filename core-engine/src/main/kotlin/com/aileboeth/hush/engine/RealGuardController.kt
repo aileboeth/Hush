@@ -20,6 +20,7 @@ import com.aileboeth.hush.contract.HushProtocol
 import com.aileboeth.hush.contract.ManagedAppInfo
 import com.aileboeth.hush.contract.MemoryOverview
 import com.aileboeth.hush.contract.PolicyConfig
+import com.aileboeth.hush.contract.RuleCleanupResult
 import com.aileboeth.hush.contract.SafetyGuardrails
 import com.aileboeth.hush.contract.SecondaryUserInfo
 import com.aileboeth.hush.contract.StandbyBucket
@@ -326,6 +327,37 @@ class RealGuardController(
             )
         }.also {
             if (it.isSuccess) refreshSnapshot()
+        }
+    }
+
+    override suspend fun runRulesNow(): Result<RuleCleanupResult> {
+        if (client.currentSession == null) {
+            val reconn = reconnect()
+            if (reconn.isFailure) {
+                _daemonStatus.value = DaemonStatus.Disconnected
+                _secondaryUsers.value = emptyList()
+                return Result.failure(reconn.exceptionOrNull() ?: IllegalStateException("守护进程未连接，请先激活"))
+            }
+        }
+        val res = client.call(HushProtocol.METHOD_RUN_RULES_NOW)
+        return res.map { resp ->
+            HushProtocol.decodeRuleCleanupResult(resp.obj("data").orEmpty())
+        }.also {
+            if (it.isSuccess) {
+                val r = it.getOrThrow()
+                HushLog.i(
+                    "Guard",
+                    "runRulesNow forceStopped=${r.forceStoppedCount} softTrimmed=${r.softTrimmedCount} " +
+                        "stoppedUsers=${r.stoppedUsersCount} skippedAudio=${r.skippedAudioCount} freedKb=${r.freedKb}",
+                )
+                refreshSnapshot()
+            } else {
+                HushLog.w("Guard", "runRulesNow failed", it.exceptionOrNull())
+                if (client.currentSession == null) {
+                    _daemonStatus.value = DaemonStatus.Disconnected
+                    _secondaryUsers.value = emptyList()
+                }
+            }
         }
     }
 

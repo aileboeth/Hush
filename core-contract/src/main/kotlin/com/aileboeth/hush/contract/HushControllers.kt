@@ -48,6 +48,9 @@ interface GuardController {
     /** Immediately run push-safe soft trim across a batch of app targets. */
     suspend fun softTrimBatch(targets: List<AppTarget>): Result<BatchActionResult>
 
+    /** Immediately execute all configured background cleanup rules (FORCE_STOP, SOFT_TRIM, secondary users). */
+    suspend fun runRulesNow(): Result<RuleCleanupResult>
+
     /** Toggle reversible appops/standby-bucket restrictions on a single app instance. */
     suspend fun setAppRestriction(packageName: String, restriction: AppRestriction, userId: Int = 0): Result<Unit>
 

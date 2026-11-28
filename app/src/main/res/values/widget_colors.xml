@@ -1,0 +1,21 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="widget_card_bg">#FFFFFF</color>
+    <color name="widget_card_stroke">#1A000000</color>
+    <color name="widget_inner_tile_bg">#F2F2F7</color>
+    <color name="widget_divider">#1F3C3C43</color>
+    <color name="widget_text_primary">#1C1C1E</color>
+    <color name="widget_text_secondary">#6E6E73</color>
+    <color name="widget_text_tertiary">#8E8E93</color>
+    <color name="widget_accent_blue">#007AFF</color>
+    <color name="widget_accent_blue_text">#FFFFFF</color>
+    <color name="widget_btn_muted_fill">#EFEFF4</color>
+    <color name="widget_btn_muted_text">#6E6E73</color>
+    <color name="widget_dot_online">#34C759</color>
+    <color name="widget_dot_offline">#8E8E93</color>
+    <color name="widget_pill_online_bg">#1F34C759</color>
+    <color name="widget_pill_online_text">#1E8E3E</color>
+    <color name="widget_pill_offline_bg">#1A8E8E93</color>
+    <color name="widget_pill_offline_text">#6E6E73</color>
+    <color name="widget_hint_text">#007AFF</color>
+</resources>

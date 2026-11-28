@@ -23,8 +23,11 @@ class PolicyEngineTest {
     private class FakeBridge : SystemBridge {
         var timeMs: Long = 1_700_000_000_000L
         var fgPkg: String? = "com.bbk.launcher2"
+        var fgTarget: AppTarget? = null
         var awake: Boolean = true
         var activeAudio: Set<String> = emptySet()
+        var audioTargetsOverride: Set<AppTarget>? = null
+        var clonePackages: List<AppTarget> = emptyList()
         var memory: MemoryOverview = MemoryOverview(
             memTotalKb = 11_500_000L,
             memAvailableKb = 4_000_000L,
@@ -47,9 +50,12 @@ class PolicyEngineTest {
         override fun getSelfApkPath(): String = "/data/app/com.aileboeth.hush/base.apk"
         override fun readMemoryOverview(): MemoryOverview = memory
         override fun getForegroundPackage(): String? = fgPkg
+        override fun getForegroundTarget(): AppTarget? = fgTarget ?: super.getForegroundTarget()
         override fun isScreenAwake(): Boolean = awake
         override fun getActiveAudioPackages(): Set<String> = activeAudio
+        override fun getActiveAudioTargets(): Set<AppTarget> = audioTargetsOverride ?: super.getActiveAudioTargets()
         override fun listUserPackages(): Set<String> = runningPss.keys.toSet()
+        override fun listClonePackages(): List<AppTarget> = clonePackages
 
         override fun samplePackage(packageName: String, userId: Int): AppRuntimeSample {
             sampleCalls++
@@ -429,5 +435,182 @@ class PolicyEngineTest {
         engine.tick()
         assertFalse(engine.isScreenOffSleeping)
         assertTrue(bridge.sampleCalls > callsAtSleep)
+    }
+
+    @Test
+    fun manualRunRulesNowRunsEvenWhenAutoPolicyDisabledAndHonorsSafetyGuardrails() {
+        val bridge = FakeBridge()
+        bridge.fgPkg = "com.example.fgapp"
+        bridge.runningPss["com.example.fgapp"] = 500_000L
+        bridge.runningPss["com.example.video"] = 1_200_000L
+        bridge.runningPss["com.example.audio"] = 600_000L
+        bridge.runningPss["com.example.chat"] = 700_000L
+        bridge.runningPss["com.example.vault"] = 150_000L
+        bridge.runningPss["com.example.unset"] = 250_000L
+        bridge.runningPss["com.android.systemui"] = 400_000L
+        // Stopped app listed in activeAudio must NOT be counted as skippedAudioCount
+        bridge.activeAudio = setOf("com.example.audio", "com.example.stoppedaudio")
+        bridge.secondaryUsers.addAll(
+            listOf(
+                SecondaryUserInfo(
+                    userId = 10,
+                    name = "第二空间",
+                    running = true,
+                    processCount = 42,
+                    totalPssKb = 840_000L,
+                ),
+                SecondaryUserInfo(
+                    userId = 999,
+                    name = "应用分身",
+                    running = true,
+                    processCount = 5,
+                    totalPssKb = 180_000L,
+                    isCloneProfile = true,
+                ),
+                SecondaryUserInfo(
+                    userId = 11,
+                    name = "工作资料",
+                    running = true,
+                    processCount = 8,
+                    totalPssKb = 220_000L,
+                    isManagedProfile = true,
+                ),
+            ),
+        )
+
+        val engine = PolicyEngine(
+            bridge = bridge,
+            initialConfig = AppConfigSnapshot(
+                appGroups = mapOf(
+                    "com.example.fgapp" to AppGroup.FORCE_STOP,
+                    "com.example.video" to AppGroup.FORCE_STOP,
+                    "com.example.audio" to AppGroup.FORCE_STOP,
+                    "com.example.stoppedaudio" to AppGroup.FORCE_STOP,
+                    "com.example.chat" to AppGroup.SOFT_TRIM,
+                    "com.example.vault" to AppGroup.PROTECTED,
+                    "com.example.unset" to AppGroup.UNSET,
+                    "com.android.systemui" to AppGroup.FORCE_STOP,
+                ),
+                policy = PolicyConfig(
+                    enabled = false, // Auto policy disabled; manual trigger MUST still run!
+                    backgroundTimeoutMinutes = 30,
+                    exemptActiveAudio = true,
+                    autoStopSecondaryUsers = true,
+                    screenOffStopSecondaryUsers = false,
+                ),
+            ),
+        )
+
+        // Pre-trim chat 5 seconds ago to prove manualRunRulesNow ignores soft-trim cooldown
+        assertTrue(engine.manualSoftTrim("com.example.chat").isSuccess)
+        // Remaining PSS of chat after 40% trim: 420_000 KB; next trim will shed 40% = 168_000 KB
+        bridge.softTrimmed.clear()
+        engine.clearLogs()
+        bridge.timeMs += 5_000L
+
+        val res = engine.manualRunRulesNow().getOrThrow()
+
+        assertEquals(1, res.forceStoppedCount)
+        assertEquals(1, res.softTrimmedCount)
+        assertEquals(1, res.stoppedUsersCount)
+        assertEquals(1, res.skippedAudioCount)
+        assertEquals(3, res.totalAffectedCount)
+        assertEquals(1_200_000L + 168_000L + 840_000L, res.freedKb)
+
+        assertEquals(listOf("com.example.video"), bridge.forceStopped)
+        assertEquals(listOf("com.example.chat"), bridge.softTrimmed)
+        assertEquals(listOf(10), bridge.stoppedUsers)
+
+        // Foreground, audio-playing, soft-trimmed, protected, unset, and systemui all survive
+        assertTrue(bridge.runningPss.containsKey("com.example.fgapp"))
+        assertTrue(bridge.runningPss.containsKey("com.example.audio"))
+        assertTrue(bridge.runningPss.containsKey("com.example.chat"))
+        assertTrue(bridge.runningPss.containsKey("com.example.vault"))
+        assertTrue(bridge.runningPss.containsKey("com.example.unset"))
+        assertTrue(bridge.runningPss.containsKey("com.android.systemui"))
+        assertTrue(bridge.secondaryUsers.first { it.userId == 999 }.running)
+        assertTrue(bridge.secondaryUsers.first { it.userId == 11 }.running)
+
+        val logs = engine.getLogs()
+        assertEquals(4, logs.size)
+        assertTrue(logs.all { it.trigger == CleanupTrigger.MANUAL })
+        assertTrue(logs.any { it.packageName == "com.example.video" && it.action == CleanupAction.FORCE_STOP && it.freedKb == 1_200_000L })
+        assertTrue(logs.any { it.packageName == "com.example.chat" && it.action == CleanupAction.SOFT_TRIM && it.freedKb == 168_000L })
+        assertTrue(logs.any { it.packageName == "com.example.audio" && it.action == CleanupAction.FORCE_STOP && it.skippedReason == "正在播放音频" && it.freedKb == 0L })
+        assertTrue(logs.any { it.packageName == "user:10" && it.action == CleanupAction.STOP_USER && it.freedKb == 840_000L })
+
+        val (todayCount, todayFreed) = engine.getTodayStats()
+        assertEquals(3, todayCount)
+        assertEquals(res.freedKb, todayFreed)
+    }
+
+    @Test
+    fun manualRunRulesNowRespectsCloneInheritanceCustomGroupsAudioToggleAndSecondaryUserFlags() {
+        val bridge = FakeBridge()
+        bridge.fgTarget = AppTarget("com.example.dual", 999)
+        bridge.runningPss["com.tencent.mm"] = 500_000L
+        bridge.runningPss["com.tencent.mm@999"] = 400_000L
+        bridge.runningPss["com.example.dual@999"] = 350_000L
+        bridge.runningPss["com.example.customkill"] = 300_000L
+        bridge.runningPss["com.example.audio"] = 200_000L
+        bridge.activeAudio = setOf("com.example.audio")
+        bridge.clonePackages = listOf(
+            AppTarget("com.tencent.mm", 999),
+            AppTarget("com.example.dual", 999),
+        )
+        bridge.secondaryUsers.add(
+            SecondaryUserInfo(userId = 10, name = "副空间", running = true, processCount = 12, totalPssKb = 500_000L),
+        )
+
+        val engine = PolicyEngine(
+            bridge = bridge,
+            initialConfig = AppConfigSnapshot(
+                appGroups = mapOf(
+                    "com.tencent.mm" to AppGroup.SOFT_TRIM,
+                    "com.example.audio" to AppGroup.FORCE_STOP,
+                ),
+                customGroups = listOf(
+                    CustomAppGroup(
+                        id = "cg1",
+                        name = "批量清理",
+                        action = AppGroup.FORCE_STOP,
+                        appKeys = listOf("com.example.customkill", "com.example.dual@999"),
+                    ),
+                ),
+                policy = PolicyConfig(
+                    enabled = false,
+                    exemptActiveAudio = false, // Audio exemption off -> should kill audio app
+                    softTrimIncludeDualSpace = true, // Clone inherits SOFT_TRIM from primary
+                    autoStopSecondaryUsers = false,
+                    screenOffStopSecondaryUsers = false, // Both secondary flags off -> user 10 untouched
+                ),
+            ),
+        )
+
+        val first = engine.manualRunRulesNow().getOrThrow()
+        assertEquals(2, first.forceStoppedCount) // customkill + audio
+        assertEquals(2, first.softTrimmedCount) // com.tencent.mm + com.tencent.mm@999
+        assertEquals(0, first.stoppedUsersCount)
+        assertEquals(0, first.skippedAudioCount)
+        assertEquals(300_000L + 200_000L + 200_000L + 160_000L, first.freedKb)
+        assertTrue(bridge.runningPss.containsKey("com.example.dual@999")) // live foreground dual app protected
+        assertTrue(bridge.stoppedUsers.isEmpty())
+
+        // Now enable screenOffStopSecondaryUsers only, while user 10 is CURRENT -> still protected!
+        engine.updateConfig(
+            engine.getConfig().copy(
+                policy = engine.getConfig().policy.copy(screenOffStopSecondaryUsers = true),
+            ),
+        )
+        bridge.activeUserId = 10
+        val whileInSecondary = engine.manualRunRulesNow().getOrThrow()
+        assertEquals(0, whileInSecondary.stoppedUsersCount)
+        assertTrue(bridge.stoppedUsers.isEmpty())
+
+        // Switch back to user 0 -> secondary user 10 is now stopped immediately
+        bridge.activeUserId = 0
+        val afterSwitchBack = engine.manualRunRulesNow().getOrThrow()
+        assertEquals(1, afterSwitchBack.stoppedUsersCount)
+        assertEquals(listOf(10), bridge.stoppedUsers)
     }
 }

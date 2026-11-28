@@ -10,18 +10,24 @@ import com.aileboeth.hush.contract.AppGroup
 import com.aileboeth.hush.contract.AppKey
 import com.aileboeth.hush.contract.AppRestriction
 import com.aileboeth.hush.contract.AppTarget
+import com.aileboeth.hush.contract.CleanupAction
+import com.aileboeth.hush.contract.CleanupEvent
 import com.aileboeth.hush.contract.CustomAppGroup
 import com.aileboeth.hush.contract.DaemonStatus
 import com.aileboeth.hush.contract.HushGraph
 import com.aileboeth.hush.contract.HushLog
+import com.aileboeth.hush.contract.ManagedAppInfo
 import com.aileboeth.hush.contract.MemoryOverview
 import com.aileboeth.hush.contract.PolicyConfig
+import com.aileboeth.hush.contract.RuleCleanupResult
 import com.aileboeth.hush.contract.SecondaryUserInfo
 import com.aileboeth.hush.design.formatMemoryKb
 import com.aileboeth.hush.update.AppUpdater
 import com.aileboeth.hush.update.ReleaseInfo
 import com.aileboeth.hush.update.UpdateState
+import com.aileboeth.hush.widget.HushWidgetUpdater
 import java.io.File
+import java.util.Calendar
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -62,13 +68,19 @@ class HushStore(
     val notices: SharedFlow<HushNotice> = _notices.asSharedFlow()
 
     private var initialAutoConnectDone = false
-    private var isForegrounded = true
+    private var isForegrounded = false
     private var userExplicitlyStopped: Boolean = prefs.getBoolean(KEY_USER_STOPPED, false)
     private var lastAutoRecoverAttemptMs = 0L
     private var livePollJob: Job? = null
     private var wifiRecoverJob: Job? = null
     private var policyDebounceJob: Job? = null
     private var updateDownloadJob: Job? = null
+    @Volatile
+    private var recentWidgetHint: String? = null
+    @Volatile
+    private var recentWidgetHintUntilMs: Long = 0L
+    @Volatile
+    private var hasInitializedGuardState: Boolean = false
 
     init {
         observeControllers()
@@ -117,15 +129,32 @@ class HushStore(
             ) { status, memory, apps, policy, logs ->
                 GuardSnapshot(status, memory, apps, policy, logs)
             }.collect { snap ->
+                var nextTodayFreedKb = 0L
                 _uiState.update { cur ->
                     val nextHistory = appendMemorySample(cur.memoryHistory, snap.memory)
-                    cur.copy(
+                    val next = cur.copy(
                         daemonStatus = snap.status,
                         memoryOverview = snap.memory,
                         memoryHistory = nextHistory,
                         managedApps = snap.apps,
                         policyConfig = snap.policy,
                         cleanupLogs = snap.logs,
+                    )
+                    nextTodayFreedKb = maxOf(
+                        (snap.status as? DaemonStatus.Running)?.todayFreedKb ?: 0L,
+                        next.persistedTodayFreedKb,
+                    )
+                    next
+                }
+                if (snap.status is DaemonStatus.Running || snap.memory.memTotalKb > 0L || snap.apps.isNotEmpty()) {
+                    hasInitializedGuardState = true
+                }
+                if (hasInitializedGuardState) {
+                    pushWidgets(
+                        status = snap.status,
+                        memory = snap.memory,
+                        apps = snap.apps,
+                        todayFreedKb = nextTodayFreedKb,
                     )
                 }
                 if (snap.status is DaemonStatus.Running && isForegrounded) {
@@ -205,6 +234,10 @@ class HushStore(
                 }
             }
             _uiState.update { it.copy(isReconnecting = false) }
+            hasInitializedGuardState = true
+            if (!_uiState.value.isGlobalActionBusy) {
+                pushWidgetsFromGuard()
+            }
         }
     }
 
@@ -566,6 +599,177 @@ class HushStore(
         }
     }
 
+    fun runRulesNow() {
+        if (_uiState.value.isGlobalActionBusy) return
+        scope.launch {
+            _uiState.update { it.copy(isGlobalActionBusy = true) }
+            val res = guard.runRulesNow()
+            _uiState.update { it.copy(isGlobalActionBusy = false) }
+            res.fold(
+                onSuccess = { result ->
+                    val summary = HushWidgetUpdater.formatRuleResultSummary(result)
+                    notify(summary)
+                    hasInitializedGuardState = true
+                    pushWidgetsFromGuard(statusHint = summary)
+                },
+                onFailure = { err -> notify(err.message ?: "按规则清理失败", isError = true) },
+            )
+        }
+    }
+
+    /**
+     * External one-tap cleanup entry point used by Home Screen Widgets, Quick Settings Tile,
+     * and Launcher Shortcut. Transparently attempts reconnect and Wi-Fi auto-recover if offline.
+     */
+    suspend fun runRulesNowFromExternal(): Result<RuleCleanupResult> {
+        _uiState.update { it.copy(isGlobalActionBusy = true) }
+        return try {
+            var triedAutoRecover = false
+            if (guard.daemonStatus.value !is DaemonStatus.Running) {
+                val reconn = guard.reconnect()
+                if (reconn.isFailure &&
+                    !graph.isPreviewMode &&
+                    !userExplicitlyStopped &&
+                    bootstrap.hasPairedBefore.value
+                ) {
+                    triedAutoRecover = true
+                    lastAutoRecoverAttemptMs = System.currentTimeMillis()
+                    HushLog.i("External", "Daemon offline on external clean; attempting Wi-Fi auto-recover")
+                    val recovered = bootstrap.autoRecoverOnWifi(timeoutMs = 5_500L)
+                    if (recovered.isSuccess && guard.daemonStatus.value !is DaemonStatus.Running) {
+                        guard.reconnect()
+                    }
+                }
+            }
+            var res = guard.runRulesNow()
+            if (res.isFailure &&
+                !triedAutoRecover &&
+                guard.daemonStatus.value !is DaemonStatus.Running &&
+                !graph.isPreviewMode &&
+                !userExplicitlyStopped &&
+                bootstrap.hasPairedBefore.value
+            ) {
+                lastAutoRecoverAttemptMs = System.currentTimeMillis()
+                HushLog.i("External", "Daemon disconnected during external clean; attempting Wi-Fi auto-recover")
+                if (bootstrap.autoRecoverOnWifi(timeoutMs = 5_500L).isSuccess) {
+                    if (guard.daemonStatus.value !is DaemonStatus.Running) {
+                        guard.reconnect()
+                    }
+                    res = guard.runRulesNow()
+                }
+            }
+            hasInitializedGuardState = true
+            res.onSuccess { result ->
+                val summary = HushWidgetUpdater.formatRuleResultSummary(result)
+                pushWidgetsFromGuard(statusHint = summary)
+            }.onFailure {
+                pushWidgetsFromGuard(statusHint = null)
+            }
+            res
+        } finally {
+            _uiState.update { it.copy(isGlobalActionBusy = false) }
+        }
+    }
+
+    /** Refreshes daemon status & memory overview for Home Screen Widgets. Returns true if online. */
+    suspend fun refreshForWidget(): Boolean {
+        val online = if (guard.daemonStatus.value is DaemonStatus.Running) {
+            if (guard.refreshSnapshot().isSuccess) {
+                true
+            } else {
+                guard.reconnect().isSuccess
+            }
+        } else {
+            guard.reconnect().isSuccess
+        }
+        hasInitializedGuardState = true
+        pushWidgetsFromGuard(statusHint = null, clearHint = true)
+        return online || guard.daemonStatus.value is DaemonStatus.Running
+    }
+
+    private fun pushWidgetsFromGuard(
+        statusHint: String? = null,
+        clearHint: Boolean = false,
+    ) {
+        val status = guard.daemonStatus.value
+        val memory = guard.memoryOverview.value
+        val apps = guard.managedApps.value
+        val logs = guard.cleanupLogs.value
+        pushWidgets(
+            status = status,
+            memory = memory,
+            apps = apps,
+            todayFreedKb = computeTodayFreedKb(status, logs),
+            statusHint = statusHint,
+            clearHint = clearHint,
+        )
+    }
+
+    private fun pushWidgets(
+        status: DaemonStatus,
+        memory: MemoryOverview,
+        apps: List<ManagedAppInfo>,
+        todayFreedKb: Long,
+        statusHint: String? = null,
+        clearHint: Boolean = false,
+    ) {
+        val effectiveHint = when {
+            statusHint != null -> {
+                recentWidgetHint = statusHint
+                recentWidgetHintUntilMs = System.currentTimeMillis() + WIDGET_HINT_TTL_MS
+                statusHint
+            }
+            clearHint -> {
+                recentWidgetHint = null
+                recentWidgetHintUntilMs = 0L
+                null
+            }
+            System.currentTimeMillis() < recentWidgetHintUntilMs -> recentWidgetHint
+            else -> null
+        }
+        val managedCount = apps.count {
+            it.group == AppGroup.FORCE_STOP || it.group == AppGroup.SOFT_TRIM
+        }
+        runCatching {
+            HushWidgetUpdater.refreshAll(
+                context = appContext,
+                isOnline = status is DaemonStatus.Running,
+                memAvailableKb = memory.memAvailableKb,
+                memTotalKb = memory.memTotalKb,
+                todayFreedKb = todayFreedKb,
+                managedCount = managedCount,
+                statusHint = effectiveHint,
+            )
+        }
+    }
+
+    private fun computeTodayFreedKb(
+        status: DaemonStatus,
+        logs: List<CleanupEvent>,
+    ): Long {
+        val daemonToday = (status as? DaemonStatus.Running)?.todayFreedKb ?: 0L
+        val persistedToday = if (logs.isEmpty()) {
+            0L
+        } else {
+            val cal = Calendar.getInstance().apply {
+                set(Calendar.HOUR_OF_DAY, 0)
+                set(Calendar.MINUTE, 0)
+                set(Calendar.SECOND, 0)
+                set(Calendar.MILLISECOND, 0)
+            }
+            val dayStart = cal.timeInMillis
+            logs.sumOf { ev ->
+                if (ev.timestampMs >= dayStart &&
+                    ev.skippedReason == null &&
+                    (ev.action == CleanupAction.FORCE_STOP ||
+                        ev.action == CleanupAction.SOFT_TRIM ||
+                        ev.action == CleanupAction.STOP_USER)
+                ) ev.freedKb else 0L
+            }
+        }
+        return maxOf(daemonToday, persistedToday, _uiState.value.persistedTodayFreedKb)
+    }
+
     fun forceStopNow(packageName: String, appLabel: String, userId: Int = 0) {
         val key = AppKey.encode(packageName, userId)
         if (key in _uiState.value.busyPackages) return
@@ -914,5 +1118,6 @@ class HushStore(
         private const val LIVE_POLL_INTERVAL_MS = 8_000L
         private const val MAX_HISTORY_POINTS = 24
         private const val AUTO_RECOVER_COOLDOWN_MS = 30_000L
+        private const val WIDGET_HINT_TTL_MS = 12_000L
     }
 }

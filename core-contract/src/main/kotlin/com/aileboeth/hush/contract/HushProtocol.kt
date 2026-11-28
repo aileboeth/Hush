@@ -19,6 +19,7 @@ object HushProtocol {
     const val METHOD_SOFT_TRIM = "soft_trim"
     const val METHOD_FORCE_STOP_BATCH = "force_stop_batch"
     const val METHOD_SOFT_TRIM_BATCH = "soft_trim_batch"
+    const val METHOD_RUN_RULES_NOW = "run_rules_now"
     const val METHOD_SET_RESTRICTION = "set_restriction"
     const val METHOD_RESTORE_ALL = "restore_all"
     const val METHOD_GET_LOGS = "get_logs"
@@ -247,6 +248,22 @@ object HushProtocol {
         source = m.str("source", "daemon"),
         tag = m.str("tag", "Hush"),
         message = m.str("message"),
+    )
+
+    fun encodeRuleCleanupResult(r: RuleCleanupResult): Map<String, Any?> = mapOf(
+        "forceStoppedCount" to r.forceStoppedCount,
+        "softTrimmedCount" to r.softTrimmedCount,
+        "stoppedUsersCount" to r.stoppedUsersCount,
+        "skippedAudioCount" to r.skippedAudioCount,
+        "freedKb" to r.freedKb,
+    )
+
+    fun decodeRuleCleanupResult(m: Map<String, Any?>): RuleCleanupResult = RuleCleanupResult(
+        forceStoppedCount = m.intVal("forceStoppedCount"),
+        softTrimmedCount = m.intVal("softTrimmedCount"),
+        stoppedUsersCount = m.intVal("stoppedUsersCount"),
+        skippedAudioCount = m.intVal("skippedAudioCount"),
+        freedKb = m.longVal("freedKb"),
     )
 }
 

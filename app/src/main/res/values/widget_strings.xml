@@ -1,0 +1,39 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Compact & Panel Home Screen Widgets -->
+    <string name="widget_compact_label">Hush 一键清理</string>
+    <string name="widget_compact_description">精简 2×1 卡片，随时查看可用内存并一键按规则清理后台</string>
+    <string name="widget_panel_label">Hush 内存面板</string>
+    <string name="widget_panel_description">4×2 守护面板，实时展示可用内存、今日释放与规则应用，一键清理后台</string>
+
+    <string name="widget_brand_short">Hush</string>
+    <string name="widget_brand_full">Hush 静默</string>
+    <string name="widget_status_online">守护中</string>
+    <string name="widget_status_offline">未连接</string>
+    <string name="widget_pending_activation">待激活</string>
+    <string name="widget_metric_available_ram">可用内存</string>
+    <string name="widget_metric_today_freed">今日释放</string>
+    <string name="widget_metric_managed_apps">规则应用</string>
+    <string name="widget_placeholder_dash">--</string>
+    <string name="widget_placeholder_zero_mb">0 MB</string>
+    <string name="widget_placeholder_zero_apps">0 个</string>
+
+    <string name="widget_clean_now_short">一键清理</string>
+    <string name="widget_clean_now_full">按规则一键清理</string>
+    <string name="widget_cleaning">清理中…</string>
+    <string name="widget_refreshing">同步中…</string>
+    <string name="widget_refresh_cd">刷新状态</string>
+    <string name="widget_toast_cleaning_started">正在按规则清理后台…</string>
+    <string name="widget_toast_already_cleaning">正在清理中，请稍候</string>
+    <string name="widget_toast_offline">守护进程未连接，请先打开 Hush 激活</string>
+
+    <!-- Quick Settings Tile -->
+    <string name="tile_hush_clean_label">静默清理</string>
+    <string name="tile_subtitle_ready">按规则立即清理</string>
+    <string name="tile_subtitle_offline">点此尝试恢复并清理</string>
+
+    <!-- Launcher Shortcut -->
+    <string name="shortcut_clean_short_label">一键清理</string>
+    <string name="shortcut_clean_long_label">按规则一键清理</string>
+    <string name="shortcut_clean_disabled">Hush 快捷清理暂不可用</string>
+</resources>

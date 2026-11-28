@@ -1,11 +1,14 @@
 package com.aileboeth.hush.daemon
 
+import com.aileboeth.hush.contract.AppConfigSnapshot
+import com.aileboeth.hush.contract.AppGroup
 import com.aileboeth.hush.contract.AppRestriction
 import com.aileboeth.hush.contract.AppRuntimeSample
 import com.aileboeth.hush.contract.AppTarget
 import com.aileboeth.hush.contract.HushProtocol
 import com.aileboeth.hush.contract.MemoryOverview
 import com.aileboeth.hush.contract.MiniJson
+import com.aileboeth.hush.contract.PolicyConfig
 import com.aileboeth.hush.contract.SecondaryUserInfo
 import com.aileboeth.hush.contract.StandbyBucket
 import com.aileboeth.hush.contract.boolVal
@@ -148,6 +151,122 @@ class DaemonRpcServerTest {
                 w.write(MiniJson.stringify(mapOf("method" to HushProtocol.METHOD_PING)))
                 w.newLine(); w.flush()
                 assertTrue(MiniJson.parseObject(r.readLine()).boolVal("ok"))
+            }
+        } finally {
+            server.stop()
+        }
+    }
+
+    @Test
+    fun servesRunRulesNowRpcAndEncodesRuleCleanupResult() {
+        val runningPss = linkedMapOf(
+            "com.example.shop" to 500_000L,
+            "com.example.audio" to 300_000L,
+            "com.tencent.mm" to 600_000L,
+            "com.example.fg" to 400_000L,
+        )
+        var user10Running = true
+        var memAvail = 5_000_000L
+        val bridge = object : SystemBridge {
+            override fun nowMs() = 1_700_000_000_000L
+            override fun currentPid() = 9999
+            override fun currentUid() = 2000
+            override fun getSelfApkPath() = "/data/app/base.apk"
+            override fun readMemoryOverview() = MemoryOverview(memTotalKb = 12_000_000L, memAvailableKb = memAvail)
+            override fun getForegroundPackage() = "com.example.fg"
+            override fun isScreenAwake() = true
+            override fun getActiveAudioPackages() = setOf("com.example.audio")
+            override fun listUserPackages() = runningPss.keys.toSet()
+            override fun samplePackage(packageName: String, userId: Int): AppRuntimeSample {
+                val pss = if (userId == 0) runningPss[packageName] ?: 0L else 0L
+                return AppRuntimeSample(packageName = packageName, userId = userId, running = pss > 0L, totalPssKb = pss)
+            }
+            override fun forceStop(packageName: String, userId: Int): Boolean {
+                runningPss.remove(packageName)
+                return true
+            }
+            override fun softTrim(packageName: String, userId: Int): Boolean {
+                val before = runningPss[packageName] ?: 0L
+                runningPss[packageName] = (before * 60) / 100
+                return true
+            }
+            override fun applyRestriction(packageName: String, restriction: AppRestriction, userId: Int) = true
+            override fun readRestriction(packageName: String, userId: Int) = AppRestriction() to StandbyBucket.ACTIVE
+            override fun listSecondaryUsers() = listOf(
+                SecondaryUserInfo(userId = 10, name = "cys", running = user10Running, processCount = 40, totalPssKb = 820_000L),
+            )
+            override fun stopUser(userId: Int): Boolean {
+                if (userId != 10) return false
+                user10Running = false
+                memAvail += 820_000L
+                return true
+            }
+        }
+
+        val token = "fedcba9876543210fedcba9876543210"
+        val server = DaemonRpcServer(
+            engine = PolicyEngine(bridge),
+            bridge = bridge,
+            authToken = token,
+            versionCode = 8,
+            preferredPort = 0,
+        )
+        val port = server.start()
+        try {
+            Socket("127.0.0.1", port).use { sock ->
+                val w = BufferedWriter(OutputStreamWriter(sock.getOutputStream()))
+                val r = BufferedReader(InputStreamReader(sock.getInputStream()))
+                w.write(MiniJson.stringify(mapOf("token" to token, "protocol" to 1)))
+                w.newLine(); w.flush()
+                assertTrue(MiniJson.parseObject(r.readLine()).boolVal("ok"))
+
+                val cfg = AppConfigSnapshot(
+                    appGroups = mapOf(
+                        "com.example.shop" to AppGroup.FORCE_STOP,
+                        "com.example.audio" to AppGroup.FORCE_STOP,
+                        "com.example.fg" to AppGroup.FORCE_STOP,
+                        "com.tencent.mm" to AppGroup.SOFT_TRIM,
+                    ),
+                    policy = PolicyConfig(
+                        enabled = false,
+                        exemptActiveAudio = true,
+                        autoStopSecondaryUsers = true,
+                    ),
+                )
+                w.write(
+                    MiniJson.stringify(
+                        mapOf(
+                            "method" to HushProtocol.METHOD_SYNC_CONFIG,
+                            "params" to HushProtocol.encodeConfigSnapshot(cfg),
+                        ),
+                    ),
+                )
+                w.newLine(); w.flush()
+                assertTrue(MiniJson.parseObject(r.readLine()).boolVal("ok"))
+
+                w.write(MiniJson.stringify(mapOf("method" to HushProtocol.METHOD_RUN_RULES_NOW)))
+                w.newLine(); w.flush()
+                val reply = MiniJson.parseObject(r.readLine())
+                assertTrue(reply.boolVal("ok"))
+
+                val data = reply.obj("data")!!
+                assertEquals(1, data.intVal("forceStoppedCount"))
+                assertEquals(1, data.intVal("softTrimmedCount"))
+                assertEquals(1, data.intVal("stoppedUsersCount"))
+                assertEquals(1, data.intVal("skippedAudioCount"))
+                assertEquals(500_000L + 240_000L + 820_000L, data.longVal("freedKb"))
+
+                val decoded = HushProtocol.decodeRuleCleanupResult(data)
+                assertEquals(3, decoded.totalAffectedCount)
+                assertEquals(1, decoded.skippedAudioCount)
+                assertEquals(1_560_000L, decoded.freedKb)
+
+                w.write(MiniJson.stringify(mapOf("method" to HushProtocol.METHOD_GET_LOGS)))
+                w.newLine(); w.flush()
+                val logsReply = MiniJson.parseObject(r.readLine())
+                assertTrue(logsReply.boolVal("ok"))
+                val logs = logsReply.obj("data")?.listOfObj("logs").orEmpty()
+                assertEquals(4, logs.size)
             }
         } finally {
             server.stop()

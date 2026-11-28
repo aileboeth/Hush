@@ -1,6 +1,7 @@
 package com.aileboeth.hush.engine
 
 import com.aileboeth.hush.contract.AdbEndpoint
+import com.aileboeth.hush.contract.AppConfigSnapshot
 import com.aileboeth.hush.contract.AppGroup
 import com.aileboeth.hush.contract.AppKey
 import com.aileboeth.hush.contract.AppRestriction
@@ -21,6 +22,7 @@ import com.aileboeth.hush.contract.HushProtocol
 import com.aileboeth.hush.contract.ManagedAppInfo
 import com.aileboeth.hush.contract.MemoryOverview
 import com.aileboeth.hush.contract.PolicyConfig
+import com.aileboeth.hush.contract.RuleCleanupResult
 import com.aileboeth.hush.contract.SafetyGuardrails
 import com.aileboeth.hush.contract.SecondaryUserInfo
 import com.aileboeth.hush.contract.StandbyBucket
@@ -353,6 +355,83 @@ class FakeGuardController : GuardController {
         return Result.success(BatchActionResult(affectedCount = affected, freedKb = freed))
     }
 
+    override suspend fun runRulesNow(): Result<RuleCleanupResult> {
+        delay(180)
+        val policy = _policyConfig.value
+        val snapshotApps = _managedApps.value
+        val effectiveGroups = AppConfigSnapshot(
+            appGroups = snapshotApps.associate { it.appKey to it.group },
+            policy = policy,
+            customGroups = _customGroups.value,
+        ).resolveEffectiveGroups().toMutableMap()
+        if (policy.softTrimIncludeDualSpace) {
+            for (app in snapshotApps) {
+                val target = AppTarget(app.packageName, app.userId)
+                if (app.isDualSpace &&
+                    target !in effectiveGroups &&
+                    effectiveGroups[AppTarget(app.packageName, 0)] == AppGroup.SOFT_TRIM
+                ) {
+                    effectiveGroups[target] = AppGroup.SOFT_TRIM
+                }
+            }
+        }
+
+        var forceStoppedCount = 0
+        var softTrimmedCount = 0
+        var stoppedUsersCount = 0
+        var skippedAudioCount = 0
+        var freedKb = 0L
+
+        for (app in snapshotApps) {
+            if (!app.running) continue
+            if (SafetyGuardrails.isSystemProtected(app.packageName)) continue
+            val group = effectiveGroups[AppTarget(app.packageName, app.userId)] ?: continue
+            if (group != AppGroup.FORCE_STOP && group != AppGroup.SOFT_TRIM) continue
+
+            if (policy.exemptActiveAudio && app.isPlayingAudio) {
+                skippedAudioCount++
+                val action = if (group == AppGroup.SOFT_TRIM) CleanupAction.SOFT_TRIM else CleanupAction.FORCE_STOP
+                prependSkippedLog(app, action, CleanupTrigger.MANUAL, "正在播放音频")
+                continue
+            }
+
+            when (group) {
+                AppGroup.FORCE_STOP -> {
+                    forceStopNow(app.packageName, app.userId).onSuccess { freed ->
+                        forceStoppedCount++
+                        freedKb += freed
+                    }
+                }
+                AppGroup.SOFT_TRIM -> {
+                    softTrimNow(app.packageName, app.userId).onSuccess { freed ->
+                        softTrimmedCount++
+                        freedKb += freed
+                    }
+                }
+            }
+        }
+
+        if (policy.autoStopSecondaryUsers || policy.screenOffStopSecondaryUsers) {
+            for (u in _secondaryUsers.value) {
+                if (!u.isFullSecondarySystem || !u.canStop) continue
+                stopSecondaryUser(u.userId).onSuccess { freed ->
+                    stoppedUsersCount++
+                    freedKb += freed
+                }
+            }
+        }
+
+        return Result.success(
+            RuleCleanupResult(
+                forceStoppedCount = forceStoppedCount,
+                softTrimmedCount = softTrimmedCount,
+                stoppedUsersCount = stoppedUsersCount,
+                skippedAudioCount = skippedAudioCount,
+                freedKb = freedKb,
+            ),
+        )
+    }
+
     override suspend fun setAppRestriction(packageName: String, restriction: AppRestriction, userId: Int): Result<Unit> {
         val target = _managedApps.value.firstOrNull { it.packageName == packageName && it.userId == userId }
             ?: return Result.failure(IllegalArgumentException("App not found"))
@@ -424,6 +503,14 @@ class FakeGuardController : GuardController {
             freedKb = freed,
         )
         _cleanupLogs.update { listOf(event) + it }
+        _daemonStatus.update { s ->
+            if (s is DaemonStatus.Running) {
+                s.copy(
+                    todayCleanupCount = s.todayCleanupCount + 1,
+                    todayFreedKb = s.todayFreedKb + freed,
+                )
+            } else s
+        }
         return Result.success(freed)
     }
 
@@ -469,6 +556,25 @@ class FakeGuardController : GuardController {
                 )
             } else s
         }
+    }
+
+    private fun prependSkippedLog(
+        app: ManagedAppInfo,
+        action: CleanupAction,
+        trigger: CleanupTrigger,
+        skippedReason: String,
+    ) {
+        val event = CleanupEvent(
+            id = idGen.getAndIncrement(),
+            timestampMs = System.currentTimeMillis(),
+            packageName = app.appKey,
+            appLabel = app.displayLabel,
+            action = action,
+            trigger = trigger,
+            freedKb = 0L,
+            skippedReason = skippedReason,
+        )
+        _cleanupLogs.update { listOf(event) + it }
     }
 }
 

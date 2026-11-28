@@ -67,6 +67,7 @@ import com.aileboeth.hush.design.staggeredCascade
 import com.aileboeth.hush.state.HushUiState
 import com.aileboeth.hush.update.AppUpdater
 import com.aileboeth.hush.update.UpdateState
+import com.aileboeth.hush.widget.HushWidgetUpdater
 import kotlin.math.roundToInt
 
 /**
@@ -77,6 +78,7 @@ import kotlin.math.roundToInt
 fun PoliciesScreen(
     uiState: HushUiState,
     onUpdatePolicy: (PolicyConfig, Boolean) -> Unit,
+    onRunRulesNow: () -> Unit = {},
     onOpenActivitySheet: () -> Unit,
     onRestoreAllRestrictions: () -> Unit,
     onOpenActivation: () -> Unit,
@@ -85,6 +87,7 @@ fun PoliciesScreen(
     onOpenUpdateDialog: () -> Unit = {},
     onOpenDisclaimer: () -> Unit = {},
     onOpenDiagnostics: () -> Unit = {},
+    onNotice: (String) -> Unit = {},
     listState: LazyListState = rememberLazyListState(),
     modifier: Modifier = Modifier,
 ) {
@@ -314,6 +317,15 @@ fun PoliciesScreen(
                 SectionCaption("守护与安全")
                 AppleGroupedCard {
                     AppleNavActionRow(
+                        title = "立即按规则清理后台",
+                        trailing = if (uiState.isGlobalActionBusy) "清理中…" else null,
+                        titleColor = c.blue,
+                        enabled = isRunning && !uiState.isGlobalActionBusy,
+                        showChevron = false,
+                        onClick = onRunRulesNow,
+                    )
+                    AppleInsetDivider()
+                    AppleNavActionRow(
                         title = "查看清理记录",
                         trailing = "${uiState.cleanupLogs.size} 条",
                         onClick = onOpenActivitySheet,
@@ -344,6 +356,44 @@ fun PoliciesScreen(
             }
         }
 
+        // Section 4.5: Home Screen Widgets, Quick Settings Tile & Launcher Shortcut
+        item(key = "widget_shortcuts") {
+            val pinFallbackHint = "请在桌面双指捏合 → 添加组件 → 找到 Hush 添加"
+            Column(
+                modifier = Modifier.staggeredCascade(5, stagger),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                SectionCaption("桌面组件与控制中心")
+                AppleGroupedCard {
+                    AppleNavActionRow(
+                        title = "添加精简清理组件 (2×1)",
+                        trailing = "桌面",
+                        onClick = {
+                            if (!HushWidgetUpdater.requestPinCompactWidget(context)) {
+                                onNotice(pinFallbackHint)
+                            }
+                        },
+                    )
+                    AppleInsetDivider()
+                    AppleNavActionRow(
+                        title = "添加内存面板组件 (4×2)",
+                        trailing = "桌面",
+                        onClick = {
+                            if (!HushWidgetUpdater.requestPinPanelWidget(context)) {
+                                onNotice(pinFallbackHint)
+                            }
+                        },
+                    )
+                }
+                Text(
+                    text = "也可下拉系统控制中心，点击编辑添加「静默清理」快捷磁贴，或长按桌面 Hush 图标一键清理。",
+                    style = HushType.micro,
+                    color = c.textTertiary,
+                    modifier = Modifier.padding(horizontal = 12.dp),
+                )
+            }
+        }
+
         // Section 5: About, Author GitHub, Auto-Update & Disclaimer
         item(key = "about_update") {
             val updateTrailing = when (val u = uiState.updateState) {
@@ -362,7 +412,7 @@ fun PoliciesScreen(
                 uiState.updateState is UpdateState.ReadyToInstall
 
             Column(
-                modifier = Modifier.staggeredCascade(5, stagger),
+                modifier = Modifier.staggeredCascade(6, stagger),
                 verticalArrangement = Arrangement.spacedBy(8.dp),
             ) {
                 SectionCaption("关于与更新")

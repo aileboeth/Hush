@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="utf-8"?>
+<shortcuts xmlns:android="http://schemas.android.com/apk/res/android">
+    <shortcut
+        android:enabled="true"
+        android:icon="@drawable/ic_shortcut_clean"
+        android:shortcutDisabledMessage="@string/shortcut_clean_disabled"
+        android:shortcutId="quick_clean_now"
+        android:shortcutLongLabel="@string/shortcut_clean_long_label"
+        android:shortcutShortLabel="@string/shortcut_clean_short_label">
+        <intent
+            android:action="com.aileboeth.hush.action.QUICK_CLEAN_SHORTCUT"
+            android:targetClass="com.aileboeth.hush.widget.QuickCleanShortcutActivity"
+            android:targetPackage="com.aileboeth.hush" />
+    </shortcut>
+</shortcuts>

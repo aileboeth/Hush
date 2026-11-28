@@ -67,6 +67,17 @@ data class BatchActionResult(
     val freedKb: Long = 0L,
 )
 
+data class RuleCleanupResult(
+    val forceStoppedCount: Int = 0,
+    val softTrimmedCount: Int = 0,
+    val stoppedUsersCount: Int = 0,
+    val skippedAudioCount: Int = 0,
+    val freedKb: Long = 0L,
+) {
+    val totalAffectedCount: Int
+        get() = forceStoppedCount + softTrimmedCount + stoppedUsersCount
+}
+
 enum class CleanupAction {
     FORCE_STOP,
     SOFT_TRIM,
