@@ -45,6 +45,7 @@ object HushProtocol {
         "autoStopSecondaryUsers" to p.autoStopSecondaryUsers,
         "secondaryUserStopDelayMinutes" to p.secondaryUserStopDelayMinutes,
         "screenOffStopSecondaryUsers" to p.screenOffStopSecondaryUsers,
+        "quickCleanIncludeUnset" to p.quickCleanIncludeUnset,
     )
 
     fun decodePolicy(m: Map<String, Any?>): PolicyConfig = PolicyConfig(
@@ -61,6 +62,7 @@ object HushProtocol {
         autoStopSecondaryUsers = m.boolVal("autoStopSecondaryUsers", true),
         secondaryUserStopDelayMinutes = m.intVal("secondaryUserStopDelayMinutes", 1).coerceIn(0, 30),
         screenOffStopSecondaryUsers = m.boolVal("screenOffStopSecondaryUsers", true),
+        quickCleanIncludeUnset = m.boolVal("quickCleanIncludeUnset", true),
     )
 
     fun encodeRestriction(r: AppRestriction): Map<String, Any?> = mapOf(
@@ -256,6 +258,7 @@ object HushProtocol {
         "stoppedUsersCount" to r.stoppedUsersCount,
         "skippedAudioCount" to r.skippedAudioCount,
         "freedKb" to r.freedKb,
+        "cleanedLabels" to r.cleanedLabels.filter { it.isNotBlank() }.take(12),
     )
 
     fun decodeRuleCleanupResult(m: Map<String, Any?>): RuleCleanupResult = RuleCleanupResult(
@@ -264,6 +267,10 @@ object HushProtocol {
         stoppedUsersCount = m.intVal("stoppedUsersCount"),
         skippedAudioCount = m.intVal("skippedAudioCount"),
         freedKb = m.longVal("freedKb"),
+        cleanedLabels = (m["cleanedLabels"] as? List<*>)
+            ?.mapNotNull { (it as? String)?.takeIf { s -> s.isNotBlank() } }
+            ?.take(12)
+            .orEmpty(),
     )
 }
 

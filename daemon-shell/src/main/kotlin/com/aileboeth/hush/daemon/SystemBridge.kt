@@ -74,6 +74,11 @@ interface SystemBridge {
      */
     fun softTrim(packageName: String, userId: Int = 0): Boolean
 
+    /**
+     * Flushes remaining cached background processes via `am kill-all` (similar to system Recents "×").
+     */
+    fun killAllBackgroundProcesses(): Boolean = false
+
     fun applyRestriction(packageName: String, restriction: AppRestriction, userId: Int = 0): Boolean
     fun lastRestrictionError(): String? = null
     fun readRestriction(packageName: String, userId: Int = 0): Pair<AppRestriction, StandbyBucket>

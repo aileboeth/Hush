@@ -43,6 +43,8 @@ class PolicyEngineTest {
         val secondaryUsers = ArrayList<SecondaryUserInfo>()
         val stoppedUsers = ArrayList<Int>()
         var sampleCalls: Int = 0
+        var killAllCalls: Int = 0
+        var killAllExtraFreedKb: Long = 0L
 
         override fun nowMs(): Long = timeMs
         override fun currentPid(): Int = 4242
@@ -54,7 +56,7 @@ class PolicyEngineTest {
         override fun isScreenAwake(): Boolean = awake
         override fun getActiveAudioPackages(): Set<String> = activeAudio
         override fun getActiveAudioTargets(): Set<AppTarget> = audioTargetsOverride ?: super.getActiveAudioTargets()
-        override fun listUserPackages(): Set<String> = runningPss.keys.toSet()
+        override fun listUserPackages(): Set<String> = runningPss.keys.filter { '@' !in it }.toSet()
         override fun listClonePackages(): List<AppTarget> = clonePackages
 
         override fun samplePackage(packageName: String, userId: Int): AppRuntimeSample {
@@ -89,6 +91,14 @@ class PolicyEngineTest {
             softTrimmed.add(key)
             val before = runningPss[key] ?: 0L
             runningPss[key] = (before * 60) / 100 // simulate 40% cache shed while staying alive
+            return true
+        }
+
+        override fun killAllBackgroundProcesses(): Boolean {
+            killAllCalls++
+            if (killAllExtraFreedKb > 0L) {
+                memory = memory.copy(memAvailableKb = memory.memAvailableKb + killAllExtraFreedKb)
+            }
             return true
         }
 
@@ -497,6 +507,7 @@ class PolicyEngineTest {
                     exemptActiveAudio = true,
                     autoStopSecondaryUsers = true,
                     screenOffStopSecondaryUsers = false,
+                    quickCleanIncludeUnset = false, // Strict rules-only mode leaves UNSET untouched
                 ),
             ),
         )
@@ -516,6 +527,11 @@ class PolicyEngineTest {
         assertEquals(1, res.skippedAudioCount)
         assertEquals(3, res.totalAffectedCount)
         assertEquals(1_200_000L + 168_000L + 840_000L, res.freedKb)
+        assertEquals(0, bridge.killAllCalls)
+        assertEquals(
+            listOf("com.example.video", "第二系统 · 第二空间", "com.example.chat"),
+            res.cleanedLabels,
+        )
 
         assertEquals(listOf("com.example.video"), bridge.forceStopped)
         assertEquals(listOf("com.example.chat"), bridge.softTrimmed)
@@ -612,5 +628,127 @@ class PolicyEngineTest {
         val afterSwitchBack = engine.manualRunRulesNow().getOrThrow()
         assertEquals(1, afterSwitchBack.stoppedUsersCount)
         assertEquals(listOf(10), bridge.stoppedUsers)
+    }
+
+    @Test
+    fun manualRunRulesNowQuickCleanIncludeUnsetStopsUnsetAppsAndFlushesCacheSafely() {
+        val bridge = FakeBridge()
+        bridge.fgPkg = "com.example.fg_unset"
+        bridge.runningPss["com.example.fg_unset"] = 500_000L
+        bridge.runningPss["com.example.video"] = 1_100_000L
+        bridge.runningPss["com.example.unset_big"] = 900_000L
+        bridge.runningPss["com.example.unset_music"] = 350_000L
+        bridge.runningPss["com.example.unset_clone@999"] = 450_000L
+        bridge.runningPss["com.tencent.mm"] = 600_000L
+        bridge.runningPss["com.tencent.mm@999"] = 500_000L
+        bridge.runningPss["com.example.vault"] = 200_000L
+        bridge.runningPss["com.aileboeth.hush"] = 120_000L
+        bridge.runningPss["com.android.systemui"] = 400_000L
+        bridge.activeAudio = setOf("com.example.unset_music")
+        bridge.clonePackages = listOf(
+            AppTarget("com.tencent.mm", 999),
+            AppTarget("com.example.unset_clone", 999),
+        )
+        bridge.secondaryUsers.add(
+            SecondaryUserInfo(userId = 10, name = "工作空间", running = true, processCount = 30, totalPssKb = 750_000L),
+        )
+
+        val engine = PolicyEngine(
+            bridge = bridge,
+            initialConfig = AppConfigSnapshot(
+                appGroups = mapOf(
+                    "com.example.video" to AppGroup.FORCE_STOP,
+                    "com.tencent.mm" to AppGroup.SOFT_TRIM,
+                    "com.example.vault" to AppGroup.PROTECTED,
+                ),
+                policy = PolicyConfig(
+                    enabled = false,
+                    exemptActiveAudio = true,
+                    softTrimIncludeDualSpace = true,
+                    autoStopSecondaryUsers = true,
+                    quickCleanIncludeUnset = true,
+                ),
+            ),
+        )
+
+        val res = engine.manualRunRulesNow().getOrThrow()
+
+        assertEquals(3, res.forceStoppedCount) // video + unset_big + unset_clone@999
+        assertEquals(2, res.softTrimmedCount) // com.tencent.mm + com.tencent.mm@999
+        assertEquals(1, res.stoppedUsersCount) // user 10
+        assertEquals(1, res.skippedAudioCount) // unset_music
+        assertEquals(1, bridge.killAllCalls)
+        // 1_100_000 + 900_000 + 450_000 + 240_000 + 200_000 + 750_000 = 3_640_000
+        assertEquals(3_640_000L, res.freedKb)
+
+        assertEquals(
+            listOf(
+                "com.example.video",
+                "com.example.unset_big",
+                "第二系统 · 工作空间",
+                "com.example.unset_clone@999",
+                "com.tencent.mm",
+                "com.tencent.mm@999",
+            ),
+            res.cleanedLabels,
+        )
+
+        assertTrue(bridge.forceStopped.containsAll(listOf("com.example.video", "com.example.unset_big", "com.example.unset_clone@999")))
+        assertEquals(3, bridge.forceStopped.size)
+        assertTrue(bridge.softTrimmed.containsAll(listOf("com.tencent.mm", "com.tencent.mm@999")))
+        assertEquals(2, bridge.softTrimmed.size)
+
+        // Strict safety: foreground, active audio, PROTECTED, SOFT_TRIM (alive!), SELF_PACKAGE, systemui all survive
+        assertTrue(bridge.runningPss.containsKey("com.example.fg_unset"))
+        assertTrue(bridge.runningPss.containsKey("com.example.unset_music"))
+        assertTrue(bridge.runningPss.containsKey("com.example.vault"))
+        assertTrue(bridge.runningPss.containsKey("com.tencent.mm"))
+        assertTrue(bridge.runningPss.containsKey("com.tencent.mm@999"))
+        assertTrue(bridge.runningPss.containsKey("com.aileboeth.hush"))
+        assertTrue(bridge.runningPss.containsKey("com.android.systemui"))
+
+        val logs = engine.getLogs()
+        assertTrue(logs.all { it.trigger == CleanupTrigger.MANUAL })
+        assertTrue(logs.any { it.packageName == "com.example.unset_music" && it.skippedReason == "正在播放音频" })
+    }
+
+    @Test
+    fun manualRunRulesNowQuickCleanUsesMaxRamDeltaAndCapsCleanedLabelsAtTwelve() {
+        val bridge = FakeBridge()
+        bridge.killAllExtraFreedKb = 480_000L
+
+        val engine = PolicyEngine(
+            bridge = bridge,
+            initialConfig = AppConfigSnapshot(
+                policy = PolicyConfig(
+                    enabled = false,
+                    autoStopSecondaryUsers = false,
+                    screenOffStopSecondaryUsers = false,
+                    quickCleanIncludeUnset = true,
+                ),
+            ),
+        )
+
+        // 0 running apps, but `am kill-all` reclaims 480 MB of cached system RAM
+        val cacheOnly = engine.manualRunRulesNow().getOrThrow()
+        assertEquals(1, bridge.killAllCalls)
+        assertEquals(0, cacheOnly.totalAffectedCount)
+        assertEquals(480_000L, cacheOnly.freedKb)
+        assertTrue(cacheOnly.cleanedLabels.isEmpty())
+
+        // 15 running UNSET apps -> cleanedLabels sorted descending and capped at 12,
+        // and deltaMemAvailableKb exceeding summedAppFreedKb wins via maxOf()
+        for (i in 1..15) {
+            bridge.runningPss["com.example.app$i"] = i * 10_000L
+        }
+        bridge.killAllExtraFreedKb = 2_000_000L // > sum(10k..150k) = 1_200_000L
+        val many = engine.manualRunRulesNow().getOrThrow()
+        assertEquals(15, many.forceStoppedCount)
+        assertEquals(2_000_000L, many.freedKb)
+        assertEquals(12, many.cleanedLabels.size)
+        assertEquals(
+            (15 downTo 4).map { "com.example.app$it" },
+            many.cleanedLabels,
+        )
     }
 }

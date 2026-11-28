@@ -432,8 +432,14 @@ fun OverviewScreen(
                         if (mem.memTotalKb > 0L) {
                             Spacer(Modifier.height(14.dp))
                         }
+                        val deepCleanMode = uiState.policyConfig.quickCleanIncludeUnset
                         ApplePillButton(
-                            text = if (uiState.isGlobalActionBusy) "正在按规则清理…" else "按规则一键清理",
+                            text = when {
+                                uiState.isGlobalActionBusy && deepCleanMode -> "正在深度清理后台…"
+                                uiState.isGlobalActionBusy -> "正在按规则清理…"
+                                deepCleanMode -> "一键深度清理后台"
+                                else -> "按规则一键清理"
+                            },
                             onClick = onRunRulesNow,
                             enabled = !uiState.isGlobalActionBusy,
                             icon = HushIcons.Bolt,

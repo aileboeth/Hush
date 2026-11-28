@@ -161,12 +161,15 @@ class DaemonRpcServerTest {
     fun servesRunRulesNowRpcAndEncodesRuleCleanupResult() {
         val runningPss = linkedMapOf(
             "com.example.shop" to 500_000L,
+            "com.example.unset_news" to 750_000L,
             "com.example.audio" to 300_000L,
             "com.tencent.mm" to 600_000L,
+            "com.example.vault" to 180_000L,
             "com.example.fg" to 400_000L,
         )
         var user10Running = true
         var memAvail = 5_000_000L
+        var killAllCalls = 0
         val bridge = object : SystemBridge {
             override fun nowMs() = 1_700_000_000_000L
             override fun currentPid() = 9999
@@ -190,6 +193,10 @@ class DaemonRpcServerTest {
                 runningPss[packageName] = (before * 60) / 100
                 return true
             }
+            override fun killAllBackgroundProcesses(): Boolean {
+                killAllCalls++
+                return true
+            }
             override fun applyRestriction(packageName: String, restriction: AppRestriction, userId: Int) = true
             override fun readRestriction(packageName: String, userId: Int) = AppRestriction() to StandbyBucket.ACTIVE
             override fun listSecondaryUsers() = listOf(
@@ -208,7 +215,7 @@ class DaemonRpcServerTest {
             engine = PolicyEngine(bridge),
             bridge = bridge,
             authToken = token,
-            versionCode = 8,
+            versionCode = 9,
             preferredPort = 0,
         )
         val port = server.start()
@@ -226,11 +233,13 @@ class DaemonRpcServerTest {
                         "com.example.audio" to AppGroup.FORCE_STOP,
                         "com.example.fg" to AppGroup.FORCE_STOP,
                         "com.tencent.mm" to AppGroup.SOFT_TRIM,
+                        "com.example.vault" to AppGroup.PROTECTED,
                     ),
                     policy = PolicyConfig(
                         enabled = false,
                         exemptActiveAudio = true,
                         autoStopSecondaryUsers = true,
+                        quickCleanIncludeUnset = true,
                     ),
                 )
                 w.write(
@@ -250,23 +259,65 @@ class DaemonRpcServerTest {
                 assertTrue(reply.boolVal("ok"))
 
                 val data = reply.obj("data")!!
-                assertEquals(1, data.intVal("forceStoppedCount"))
-                assertEquals(1, data.intVal("softTrimmedCount"))
-                assertEquals(1, data.intVal("stoppedUsersCount"))
-                assertEquals(1, data.intVal("skippedAudioCount"))
-                assertEquals(500_000L + 240_000L + 820_000L, data.longVal("freedKb"))
+                assertEquals(2, data.intVal("forceStoppedCount")) // shop + unset_news
+                assertEquals(1, data.intVal("softTrimmedCount")) // tencent.mm
+                assertEquals(1, data.intVal("stoppedUsersCount")) // user 10
+                assertEquals(1, data.intVal("skippedAudioCount")) // audio
+                assertEquals(500_000L + 750_000L + 240_000L + 820_000L, data.longVal("freedKb"))
+                assertEquals(1, killAllCalls)
+                assertTrue(runningPss.containsKey("com.example.vault"))
+                assertTrue(runningPss.containsKey("com.example.fg"))
 
                 val decoded = HushProtocol.decodeRuleCleanupResult(data)
-                assertEquals(3, decoded.totalAffectedCount)
+                assertEquals(4, decoded.totalAffectedCount)
                 assertEquals(1, decoded.skippedAudioCount)
-                assertEquals(1_560_000L, decoded.freedKb)
+                assertEquals(2_310_000L, decoded.freedKb)
+                assertEquals(
+                    listOf(
+                        "第二系统 · cys",
+                        "com.example.unset_news",
+                        "com.example.shop",
+                        "com.tencent.mm",
+                    ),
+                    decoded.cleanedLabels,
+                )
 
                 w.write(MiniJson.stringify(mapOf("method" to HushProtocol.METHOD_GET_LOGS)))
                 w.newLine(); w.flush()
                 val logsReply = MiniJson.parseObject(r.readLine())
                 assertTrue(logsReply.boolVal("ok"))
                 val logs = logsReply.obj("data")?.listOfObj("logs").orEmpty()
-                assertEquals(4, logs.size)
+                assertEquals(5, logs.size)
+
+                // Sync quickCleanIncludeUnset = false -> UNSET app must stay untouched and kill-all NOT invoked
+                runningPss["com.example.unset_later"] = 620_000L
+                val strictCfg = cfg.copy(
+                    policy = cfg.policy.copy(
+                        quickCleanIncludeUnset = false,
+                        autoStopSecondaryUsers = false,
+                        screenOffStopSecondaryUsers = false,
+                    ),
+                )
+                w.write(
+                    MiniJson.stringify(
+                        mapOf(
+                            "method" to HushProtocol.METHOD_SYNC_CONFIG,
+                            "params" to HushProtocol.encodeConfigSnapshot(strictCfg),
+                        ),
+                    ),
+                )
+                w.newLine(); w.flush()
+                assertTrue(MiniJson.parseObject(r.readLine()).boolVal("ok"))
+
+                w.write(MiniJson.stringify(mapOf("method" to HushProtocol.METHOD_RUN_RULES_NOW)))
+                w.newLine(); w.flush()
+                val strictReply = MiniJson.parseObject(r.readLine())
+                assertTrue(strictReply.boolVal("ok"))
+                val strictDecoded = HushProtocol.decodeRuleCleanupResult(strictReply.obj("data")!!)
+                assertEquals(0, strictDecoded.forceStoppedCount)
+                assertEquals(1, strictDecoded.softTrimmedCount) // tencent.mm trimmed again
+                assertTrue(runningPss.containsKey("com.example.unset_later"))
+                assertEquals(1, killAllCalls)
             }
         } finally {
             server.stop()

@@ -1,6 +1,8 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <!-- Compact & Panel Home Screen Widgets -->
+    <!-- Home Screen Widgets (1x1 Orb, 2x1 Compact, 4x2 Panel) -->
+    <string name="widget_orb_label">Hush 单格清理</string>
+    <string name="widget_orb_description">桌面单格 1×1 极简清理球，轻触即刻动画清理并反馈释放结果</string>
     <string name="widget_compact_label">Hush 一键清理</string>
     <string name="widget_compact_description">精简 2×1 卡片，随时查看可用内存并一键按规则清理后台</string>
     <string name="widget_panel_label">Hush 内存面板</string>
@@ -20,7 +22,10 @@
 
     <string name="widget_clean_now_short">一键清理</string>
     <string name="widget_clean_now_full">按规则一键清理</string>
-    <string name="widget_cleaning">清理中…</string>
+    <string name="widget_cleaning">清理中</string>
+    <string name="widget_cleaning_progress">正在清理后台…</string>
+    <string name="widget_clean_done_short">已完成</string>
+    <string name="widget_clean_done_full">清理完成</string>
     <string name="widget_refreshing">同步中…</string>
     <string name="widget_refresh_cd">刷新状态</string>
     <string name="widget_toast_cleaning_started">正在按规则清理后台…</string>

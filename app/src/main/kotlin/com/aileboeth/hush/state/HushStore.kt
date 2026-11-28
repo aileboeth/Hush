@@ -73,12 +73,12 @@ class HushStore(
     private var lastAutoRecoverAttemptMs = 0L
     private var livePollJob: Job? = null
     private var wifiRecoverJob: Job? = null
+    private val daemonUpgradeLock = Any()
+    private var daemonUpgradeAttemptedForVersion: Int = -1
+    @Volatile
+    private var daemonUpgradeJob: Job? = null
     private var policyDebounceJob: Job? = null
     private var updateDownloadJob: Job? = null
-    @Volatile
-    private var recentWidgetHint: String? = null
-    @Volatile
-    private var recentWidgetHintUntilMs: Long = 0L
     @Volatile
     private var hasInitializedGuardState: Boolean = false
 
@@ -157,6 +157,12 @@ class HushStore(
                         todayFreedKb = nextTodayFreedKb,
                     )
                 }
+                if (snap.status is DaemonStatus.Running &&
+                    !graph.isPreviewMode &&
+                    snap.status.versionCode in 1 until BuildConfig.VERSION_CODE
+                ) {
+                    maybeTriggerDaemonUpgrade(snap.status)
+                }
                 if (snap.status is DaemonStatus.Running && isForegrounded) {
                     ensureLivePolling()
                 } else {
@@ -221,6 +227,45 @@ class HushStore(
         return (current + sample).takeLast(MAX_HISTORY_POINTS)
     }
 
+    private fun activeDaemonUpgradeJob(): Job? =
+        synchronized(daemonUpgradeLock) { daemonUpgradeJob?.takeIf { it.isActive } }
+
+    private fun maybeTriggerDaemonUpgrade(status: DaemonStatus): Job? {
+        if (graph.isPreviewMode) return null
+        val running = status as? DaemonStatus.Running ?: return null
+        val oldVersion = running.versionCode
+        if (oldVersion !in 1 until BuildConfig.VERSION_CODE) return null
+        return synchronized(daemonUpgradeLock) {
+            if (daemonUpgradeAttemptedForVersion == oldVersion) {
+                return@synchronized daemonUpgradeJob?.takeIf { it.isActive }
+            }
+            daemonUpgradeAttemptedForVersion = oldVersion
+            val job = scope.launch(Dispatchers.Main) {
+                HushLog.i(
+                    "Store",
+                    "Detected older daemon vc=$oldVersion < ${BuildConfig.VERSION_CODE}; restarting daemon",
+                )
+                _uiState.update { it.copy(isReconnecting = true) }
+                try {
+                    // Stop outdated daemon without marking userExplicitlyStopped = true so Wi-Fi auto-recover remains enabled.
+                    guard.stopDaemon()
+                    delay(500L)
+                    lastAutoRecoverAttemptMs = System.currentTimeMillis()
+                    val recovered = bootstrap.autoRecoverOnWifi(timeoutMs = 6_500L)
+                    if (recovered.isSuccess) {
+                        notify("守护进程已自动升级至 v${BuildConfig.VERSION_NAME}")
+                    } else {
+                        notify("已更新至 v${BuildConfig.VERSION_NAME}，请在 Wi-Fi 下重新激活新版守护")
+                    }
+                } finally {
+                    _uiState.update { it.copy(isReconnecting = false) }
+                }
+            }
+            daemonUpgradeJob = job
+            job
+        }
+    }
+
     private fun startInitialConnect() {
         if (initialAutoConnectDone) return
         initialAutoConnectDone = true
@@ -232,8 +277,12 @@ class HushStore(
                 if (!recovered) {
                     guard.refreshSnapshot()
                 }
+            } else {
+                maybeTriggerDaemonUpgrade(guard.daemonStatus.value)
             }
-            _uiState.update { it.copy(isReconnecting = false) }
+            if (daemonUpgradeJob?.isActive != true) {
+                _uiState.update { it.copy(isReconnecting = false) }
+            }
             hasInitializedGuardState = true
             if (!_uiState.value.isGlobalActionBusy) {
                 pushWidgetsFromGuard()
@@ -296,6 +345,7 @@ class HushStore(
         isForegrounded = true
         val status = _uiState.value.daemonStatus
         scope.launch {
+            if (daemonUpgradeJob?.isActive == true) return@launch
             if (status is DaemonStatus.Running) {
                 ensureLivePolling()
                 val snap = guard.refreshSnapshot()
@@ -603,6 +653,7 @@ class HushStore(
         if (_uiState.value.isGlobalActionBusy) return
         scope.launch {
             _uiState.update { it.copy(isGlobalActionBusy = true) }
+            (activeDaemonUpgradeJob() ?: maybeTriggerDaemonUpgrade(guard.daemonStatus.value))?.join()
             val res = guard.runRulesNow()
             _uiState.update { it.copy(isGlobalActionBusy = false) }
             res.fold(
@@ -625,9 +676,15 @@ class HushStore(
         _uiState.update { it.copy(isGlobalActionBusy = true) }
         return try {
             var triedAutoRecover = false
+            val initialUpgrade = activeDaemonUpgradeJob()
+            if (initialUpgrade != null) {
+                triedAutoRecover = true
+                initialUpgrade.join()
+            }
             if (guard.daemonStatus.value !is DaemonStatus.Running) {
                 val reconn = guard.reconnect()
                 if (reconn.isFailure &&
+                    !triedAutoRecover &&
                     !graph.isPreviewMode &&
                     !userExplicitlyStopped &&
                     bootstrap.hasPairedBefore.value
@@ -640,6 +697,11 @@ class HushStore(
                         guard.reconnect()
                     }
                 }
+            }
+            val upgradeJob = activeDaemonUpgradeJob() ?: maybeTriggerDaemonUpgrade(guard.daemonStatus.value)
+            if (upgradeJob != null) {
+                triedAutoRecover = true
+                upgradeJob.join()
             }
             var res = guard.runRulesNow()
             if (res.isFailure &&
@@ -659,12 +721,7 @@ class HushStore(
                 }
             }
             hasInitializedGuardState = true
-            res.onSuccess { result ->
-                val summary = HushWidgetUpdater.formatRuleResultSummary(result)
-                pushWidgetsFromGuard(statusHint = summary)
-            }.onFailure {
-                pushWidgetsFromGuard(statusHint = null)
-            }
+            pushWidgetsFromGuard(statusHint = null)
             res
         } finally {
             _uiState.update { it.copy(isGlobalActionBusy = false) }
@@ -683,13 +740,12 @@ class HushStore(
             guard.reconnect().isSuccess
         }
         hasInitializedGuardState = true
-        pushWidgetsFromGuard(statusHint = null, clearHint = true)
+        pushWidgetsFromGuard(statusHint = null)
         return online || guard.daemonStatus.value is DaemonStatus.Running
     }
 
     private fun pushWidgetsFromGuard(
         statusHint: String? = null,
-        clearHint: Boolean = false,
     ) {
         val status = guard.daemonStatus.value
         val memory = guard.memoryOverview.value
@@ -701,7 +757,6 @@ class HushStore(
             apps = apps,
             todayFreedKb = computeTodayFreedKb(status, logs),
             statusHint = statusHint,
-            clearHint = clearHint,
         )
     }
 
@@ -711,22 +766,7 @@ class HushStore(
         apps: List<ManagedAppInfo>,
         todayFreedKb: Long,
         statusHint: String? = null,
-        clearHint: Boolean = false,
     ) {
-        val effectiveHint = when {
-            statusHint != null -> {
-                recentWidgetHint = statusHint
-                recentWidgetHintUntilMs = System.currentTimeMillis() + WIDGET_HINT_TTL_MS
-                statusHint
-            }
-            clearHint -> {
-                recentWidgetHint = null
-                recentWidgetHintUntilMs = 0L
-                null
-            }
-            System.currentTimeMillis() < recentWidgetHintUntilMs -> recentWidgetHint
-            else -> null
-        }
         val managedCount = apps.count {
             it.group == AppGroup.FORCE_STOP || it.group == AppGroup.SOFT_TRIM
         }
@@ -738,7 +778,7 @@ class HushStore(
                 memTotalKb = memory.memTotalKb,
                 todayFreedKb = todayFreedKb,
                 managedCount = managedCount,
-                statusHint = effectiveHint,
+                statusHint = statusHint,
             )
         }
     }
@@ -1118,6 +1158,5 @@ class HushStore(
         private const val LIVE_POLL_INTERVAL_MS = 8_000L
         private const val MAX_HISTORY_POINTS = 24
         private const val AUTO_RECOVER_COOLDOWN_MS = 30_000L
-        private const val WIDGET_HINT_TTL_MS = 12_000L
     }
 }

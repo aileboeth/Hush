@@ -2,6 +2,7 @@
 <resources>
     <color name="widget_card_bg">#FFFFFF</color>
     <color name="widget_card_stroke">#1A000000</color>
+    <color name="widget_card_done_stroke">#5234C759</color>
     <color name="widget_inner_tile_bg">#F2F2F7</color>
     <color name="widget_divider">#1F3C3C43</color>
     <color name="widget_text_primary">#1C1C1E</color>
@@ -18,4 +19,16 @@
     <color name="widget_pill_offline_bg">#1A8E8E93</color>
     <color name="widget_pill_offline_text">#6E6E73</color>
     <color name="widget_hint_text">#007AFF</color>
+
+    <!-- 1x1 Orb & Celebration Accent Tokens -->
+    <color name="widget_orb_halo_bg">#1A007AFF</color>
+    <color name="widget_orb_ring_stroke">#2E007AFF</color>
+    <color name="widget_orb_cleaning_bg">#12007AFF</color>
+    <color name="widget_orb_done_halo_bg">#2234C759</color>
+    <color name="widget_orb_done_stroke">#4234C759</color>
+    <color name="widget_done_green">#1E8E3E</color>
+    <color name="widget_done_btn_fill">#28B84C</color>
+    <color name="widget_done_btn_text">#FFFFFF</color>
+    <color name="widget_done_banner_bg">#1A34C759</color>
+    <color name="widget_done_banner_text">#1D7A36</color>
 </resources>

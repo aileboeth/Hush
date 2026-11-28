@@ -381,11 +381,13 @@ class FakeGuardController : GuardController {
         var stoppedUsersCount = 0
         var skippedAudioCount = 0
         var freedKb = 0L
+        val cleanedEntries = ArrayList<Pair<String, Long>>()
 
         for (app in snapshotApps) {
             if (!app.running) continue
-            if (SafetyGuardrails.isSystemProtected(app.packageName)) continue
-            val group = effectiveGroups[AppTarget(app.packageName, app.userId)] ?: continue
+            if (app.packageName == SafetyGuardrails.SELF_PACKAGE || SafetyGuardrails.isSystemProtected(app.packageName)) continue
+            val group = effectiveGroups[AppTarget(app.packageName, app.userId)]
+                ?: if (policy.quickCleanIncludeUnset) AppGroup.FORCE_STOP else continue
             if (group != AppGroup.FORCE_STOP && group != AppGroup.SOFT_TRIM) continue
 
             if (policy.exemptActiveAudio && app.isPlayingAudio) {
@@ -400,12 +402,14 @@ class FakeGuardController : GuardController {
                     forceStopNow(app.packageName, app.userId).onSuccess { freed ->
                         forceStoppedCount++
                         freedKb += freed
+                        cleanedEntries.add(app.displayLabel to freed)
                     }
                 }
                 AppGroup.SOFT_TRIM -> {
                     softTrimNow(app.packageName, app.userId).onSuccess { freed ->
                         softTrimmedCount++
                         freedKb += freed
+                        cleanedEntries.add(app.displayLabel to freed)
                     }
                 }
             }
@@ -417,9 +421,17 @@ class FakeGuardController : GuardController {
                 stopSecondaryUser(u.userId).onSuccess { freed ->
                     stoppedUsersCount++
                     freedKb += freed
+                    val displayName = u.name.ifBlank { "User ${u.userId}" }
+                    cleanedEntries.add("第二系统 · $displayName" to freed)
                 }
             }
         }
+
+        val cleanedLabels = cleanedEntries
+            .sortedByDescending { it.second }
+            .map { it.first }
+            .distinct()
+            .take(12)
 
         return Result.success(
             RuleCleanupResult(
@@ -428,6 +440,7 @@ class FakeGuardController : GuardController {
                 stoppedUsersCount = stoppedUsersCount,
                 skippedAudioCount = skippedAudioCount,
                 freedKb = freedKb,
+                cleanedLabels = cleanedLabels,
             ),
         )
     }

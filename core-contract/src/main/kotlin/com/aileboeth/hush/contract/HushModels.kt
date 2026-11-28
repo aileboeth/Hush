@@ -73,6 +73,7 @@ data class RuleCleanupResult(
     val stoppedUsersCount: Int = 0,
     val skippedAudioCount: Int = 0,
     val freedKb: Long = 0L,
+    val cleanedLabels: List<String> = emptyList(),
 ) {
     val totalAffectedCount: Int
         get() = forceStoppedCount + softTrimmedCount + stoppedUsersCount
@@ -198,6 +199,7 @@ data class PolicyConfig(
     val autoStopSecondaryUsers: Boolean = true,
     val secondaryUserStopDelayMinutes: Int = 1,
     val screenOffStopSecondaryUsers: Boolean = true,
+    val quickCleanIncludeUnset: Boolean = true,
 )
 
 data class CleanupEvent(

@@ -48,6 +48,7 @@ import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.aileboeth.hush.AppleConfirmDialog
 import com.aileboeth.hush.BuildConfig
@@ -141,6 +142,13 @@ fun PoliciesScreen(
                         subtitle = if (policy.enabled) "按应用档位静默接管" else "已暂停自动动作",
                         checked = policy.enabled,
                         onCheckedChange = { onUpdatePolicy(policy.copy(enabled = it), true) },
+                    )
+                    AppleInsetDivider()
+                    AppleSwitchRow(
+                        title = "一键清理包含未分类应用",
+                        subtitle = "像系统多任务「×」一样清掉未分类后台并刷清缓存；常驻保护、保消息组与音频免杀不受影响",
+                        checked = policy.quickCleanIncludeUnset,
+                        onCheckedChange = { onUpdatePolicy(policy.copy(quickCleanIncludeUnset = it), true) },
                     )
                 }
                 Text(
@@ -317,7 +325,7 @@ fun PoliciesScreen(
                 SectionCaption("守护与安全")
                 AppleGroupedCard {
                     AppleNavActionRow(
-                        title = "立即按规则清理后台",
+                        title = if (policy.quickCleanIncludeUnset) "立即一键深度清理后台" else "立即按规则清理后台",
                         trailing = if (uiState.isGlobalActionBusy) "清理中…" else null,
                         titleColor = c.blue,
                         enabled = isRunning && !uiState.isGlobalActionBusy,
@@ -365,6 +373,16 @@ fun PoliciesScreen(
             ) {
                 SectionCaption("桌面组件与控制中心")
                 AppleGroupedCard {
+                    AppleNavActionRow(
+                        title = "添加单格清理组件 (1×1)",
+                        trailing = "桌面图标大小 · 动画清理",
+                        onClick = {
+                            if (!HushWidgetUpdater.requestPinOrbWidget(context)) {
+                                onNotice(pinFallbackHint)
+                            }
+                        },
+                    )
+                    AppleInsetDivider()
                     AppleNavActionRow(
                         title = "添加精简清理组件 (2×1)",
                         trailing = "桌面",
@@ -673,13 +691,16 @@ private fun AppleNavActionRow(
             .fillMaxWidth()
             .applePressScale(enabled = enabled, pressedScale = 0.985f, cornerRadius = 12.dp, onClick = onClick)
             .padding(horizontal = 16.dp, vertical = 14.dp),
-        horizontalArrangement = Arrangement.SpaceBetween,
+        horizontalArrangement = Arrangement.spacedBy(10.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         Text(
             text = title,
             style = HushType.cardTitle,
             color = if (enabled) titleColor else c.textTertiary,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.weight(1f),
         )
         Row(
             verticalAlignment = Alignment.CenterVertically,
@@ -692,6 +713,8 @@ private fun AppleNavActionRow(
                         fontWeight = if (trailingColor == c.blue) FontWeight.SemiBold else FontWeight.Normal,
                     ),
                     color = trailingColor,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
                 )
             }
             if (showChevron) {

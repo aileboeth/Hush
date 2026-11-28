@@ -333,37 +333,77 @@ class PolicyEngine(
 
     /**
      * Immediately executes all configured cleanup rules (FORCE_STOP, SOFT_TRIM, and full secondary users)
-     * regardless of [PolicyConfig.enabled], background timeouts, or soft-trim cooldowns, while strictly
-     * protecting the live foreground app, system-protected packages, PROTECTED/UNSET tiers, and active audio.
+     * regardless of [PolicyConfig.enabled], background timeouts, or soft-trim cooldowns.
+     *
+     * When [PolicyConfig.quickCleanIncludeUnset] is true, also force-stops running unclassified (`UNSET`)
+     * third-party primary & clone apps and flushes remaining cached background processes via `am kill-all`
+     * (matching system Recents "×"), while strictly protecting the live foreground app, system-protected
+     * packages, [SafetyGuardrails.SELF_PACKAGE], `PROTECTED` tier, `SOFT_TRIM` tier (trimmed only, never
+     * force-stopped), and active audio apps when [PolicyConfig.exemptActiveAudio] is enabled.
      */
     fun manualRunRulesNow(): Result<RuleCleanupResult> {
         val snap = config
         val policy = snap.policy
         val now = bridge.nowMs()
         val liveFg = bridge.getForegroundTarget()
+        val memBeforeApps = if (policy.quickCleanIncludeUnset) bridge.readMemoryOverview() else null
 
-        val effectiveGroups = resolveEffectiveGroupsWithClones(snap)
-        val managedEntries = effectiveGroups.filterValues {
-            it == AppGroup.FORCE_STOP || it == AppGroup.SOFT_TRIM
+        val clonePackages = if (policy.softTrimIncludeDualSpace || policy.quickCleanIncludeUnset) {
+            bridge.listClonePackages()
+        } else {
+            emptyList()
+        }
+        val effectiveGroups = resolveEffectiveGroupsWithClones(snap, clonePackages)
+        val candidates = LinkedHashMap<AppTarget, AppGroup>()
+        for ((target, group) in effectiveGroups) {
+            if (group != AppGroup.FORCE_STOP && group != AppGroup.SOFT_TRIM) continue
+            if (target.packageName == SafetyGuardrails.SELF_PACKAGE || SafetyGuardrails.isSystemProtected(target.packageName)) {
+                continue
+            }
+            candidates[target] = group
+        }
+
+        if (policy.quickCleanIncludeUnset) {
+            for (pkg in bridge.listUserPackages()) {
+                if (pkg.isBlank() || '@' in pkg) continue
+                if (pkg == SafetyGuardrails.SELF_PACKAGE || SafetyGuardrails.isSystemProtected(pkg)) continue
+                val target = AppTarget(pkg, 0)
+                if (target !in effectiveGroups) {
+                    candidates[target] = AppGroup.FORCE_STOP
+                }
+            }
+            for (clone in clonePackages) {
+                if (clone.packageName.isBlank()) continue
+                if (clone.packageName == SafetyGuardrails.SELF_PACKAGE || SafetyGuardrails.isSystemProtected(clone.packageName)) {
+                    continue
+                }
+                if (clone !in effectiveGroups) {
+                    candidates[clone] = AppGroup.FORCE_STOP
+                }
+            }
         }
 
         var forceStoppedCount = 0
         var softTrimmedCount = 0
         var stoppedUsersCount = 0
         var skippedAudioCount = 0
-        var freedKb = 0L
+        var summedAppFreedKb = 0L
+        val cleanedEntries = ArrayList<Pair<String, Long>>()
 
-        if (managedEntries.isNotEmpty()) {
+        if (candidates.isNotEmpty()) {
             val activeAudio = if (policy.exemptActiveAudio) {
                 bridge.getActiveAudioTargets()
             } else {
                 emptySet()
             }
-            val batchSamples = bridge.sampleTargetsBatch(managedEntries.keys.toList())
+            val batchSamples = bridge.sampleTargetsBatch(candidates.keys.toList())
 
-            for ((target, group) in managedEntries) {
+            for ((target, group) in candidates) {
                 if (target == liveFg) continue
-                if (SafetyGuardrails.isSystemProtected(target.packageName)) continue
+                if (target.packageName == SafetyGuardrails.SELF_PACKAGE || SafetyGuardrails.isSystemProtected(target.packageName)) {
+                    continue
+                }
+                if (effectiveGroups[target] == AppGroup.PROTECTED) continue
 
                 val sample = batchSamples[target]
                 if (sample == null || !sample.running) continue
@@ -383,10 +423,12 @@ class PolicyEngine(
 
                 when (group) {
                     AppGroup.FORCE_STOP -> {
+                        if (effectiveGroups[target] == AppGroup.SOFT_TRIM) continue
                         if (bridge.forceStop(target.packageName, userId = target.userId)) {
                             val freed = sample.totalPssKb.coerceAtLeast(0L)
                             forceStoppedCount++
-                            freedKb += freed
+                            summedAppFreedKb += freed
+                            cleanedEntries.add(target.key to freed)
                             lastForegroundMs.remove(target)
                             recordTargetEvent(
                                 target = target,
@@ -403,7 +445,8 @@ class PolicyEngine(
                             val after = bridge.samplePackage(target.packageName, userId = target.userId)
                             val freed = (sample.totalPssKb - after.totalPssKb).coerceAtLeast(0L)
                             softTrimmedCount++
-                            freedKb += freed
+                            summedAppFreedKb += freed
+                            cleanedEntries.add(target.key to freed)
                             recordTargetEvent(
                                 target = target,
                                 action = CleanupAction.SOFT_TRIM,
@@ -416,6 +459,18 @@ class PolicyEngine(
                     else -> Unit
                 }
             }
+        }
+
+        var freedKb = summedAppFreedKb
+        if (policy.quickCleanIncludeUnset) {
+            bridge.killAllBackgroundProcesses()
+            val memAfterApps = bridge.readMemoryOverview()
+            val deltaMemAvailableKb = if (memBeforeApps != null) {
+                (memAfterApps.memAvailableKb - memBeforeApps.memAvailableKb).coerceAtLeast(0L)
+            } else {
+                0L
+            }
+            freedKb = maxOf(summedAppFreedKb, deltaMemAvailableKb)
         }
 
         if (policy.autoStopSecondaryUsers || policy.screenOffStopSecondaryUsers) {
@@ -436,10 +491,12 @@ class PolicyEngine(
                 stoppedUsersCount++
                 freedKb += freed
                 val displayName = u.name.ifBlank { "User ${u.userId}" }
+                val userLabel = "第二系统 · $displayName"
+                cleanedEntries.add(userLabel to freed)
                 HushLog.i("Policy", "Manual-rules stopped secondary user=${u.userId} ($displayName) freedKb=$freed")
                 recordEvent(
                     packageName = "user:${u.userId}",
-                    appLabel = "第二系统 · $displayName",
+                    appLabel = userLabel,
                     action = CleanupAction.STOP_USER,
                     trigger = CleanupTrigger.MANUAL,
                     freedKb = freed,
@@ -448,9 +505,16 @@ class PolicyEngine(
             }
         }
 
+        val cleanedLabels = cleanedEntries
+            .sortedByDescending { it.second }
+            .map { it.first }
+            .distinct()
+            .take(MAX_CLEANED_LABELS)
+
         HushLog.i(
             "Policy",
-            "Manual run-rules-now forceStopped=$forceStoppedCount softTrimmed=$softTrimmedCount " +
+            "Manual run-rules-now includeUnset=${policy.quickCleanIncludeUnset} " +
+                "forceStopped=$forceStoppedCount softTrimmed=$softTrimmedCount " +
                 "stoppedUsers=$stoppedUsersCount skippedAudio=$skippedAudioCount freedKb=$freedKb",
         )
         return Result.success(
@@ -460,14 +524,19 @@ class PolicyEngine(
                 stoppedUsersCount = stoppedUsersCount,
                 skippedAudioCount = skippedAudioCount,
                 freedKb = freedKb,
+                cleanedLabels = cleanedLabels,
             ),
         )
     }
 
-    private fun resolveEffectiveGroupsWithClones(snap: AppConfigSnapshot): Map<AppTarget, AppGroup> {
+    private fun resolveEffectiveGroupsWithClones(
+        snap: AppConfigSnapshot,
+        clones: List<AppTarget>? = null,
+    ): Map<AppTarget, AppGroup> {
         val effectiveGroups = snap.resolveEffectiveGroups().toMutableMap()
         if (snap.policy.softTrimIncludeDualSpace) {
-            for (clone in bridge.listClonePackages()) {
+            val cloneList = clones ?: bridge.listClonePackages()
+            for (clone in cloneList) {
                 if (clone !in effectiveGroups && effectiveGroups[AppTarget(clone.packageName, 0)] == AppGroup.SOFT_TRIM) {
                     effectiveGroups[clone] = AppGroup.SOFT_TRIM
                 }
@@ -815,5 +884,6 @@ class PolicyEngine(
     companion object {
         const val MAX_LOG_ENTRIES = 200
         const val MIN_PRESSURE_GRACE_MS = 60_000L
+        const val MAX_CLEANED_LABELS = 12
     }
 }

@@ -58,7 +58,7 @@ class HushCleanTileService : TileService() {
         ) { result ->
             result.fold(
                 onSuccess = { res ->
-                    lastResultSubtitle = HushWidgetUpdater.formatShortHint(res)
+                    lastResultSubtitle = HushWidgetUpdater.formatCleanedDetailHint(res)
                     lastResultAtMs = System.currentTimeMillis()
                 },
                 onFailure = {

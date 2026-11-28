@@ -33,6 +33,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.withContext
+import java.util.concurrent.ConcurrentHashMap
 
 /**
  * Production implementation of [GuardController].
@@ -46,7 +47,7 @@ class RealGuardController(
 ) : GuardController {
 
     private var configSnapshot: AppConfigSnapshot = store.loadConfig()
-    private val labelCache = HashMap<String, String>()
+    private val labelCache = ConcurrentHashMap<String, String>()
     private val cloneTargetsCache = LinkedHashSet<AppTarget>()
 
     private val _daemonStatus = MutableStateFlow<DaemonStatus>(DaemonStatus.Disconnected)
@@ -340,24 +341,56 @@ class RealGuardController(
             }
         }
         val res = client.call(HushProtocol.METHOD_RUN_RULES_NOW)
-        return res.map { resp ->
-            HushProtocol.decodeRuleCleanupResult(resp.obj("data").orEmpty())
-        }.also {
-            if (it.isSuccess) {
-                val r = it.getOrThrow()
-                HushLog.i(
-                    "Guard",
-                    "runRulesNow forceStopped=${r.forceStoppedCount} softTrimmed=${r.softTrimmedCount} " +
-                        "stoppedUsers=${r.stoppedUsersCount} skippedAudio=${r.skippedAudioCount} freedKb=${r.freedKb}",
-                )
-                refreshSnapshot()
-            } else {
-                HushLog.w("Guard", "runRulesNow failed", it.exceptionOrNull())
-                if (client.currentSession == null) {
-                    _daemonStatus.value = DaemonStatus.Disconnected
-                    _secondaryUsers.value = emptyList()
-                }
+        if (res.isFailure) {
+            val err = res.exceptionOrNull() ?: IllegalStateException("按规则清理失败")
+            HushLog.w("Guard", "runRulesNow failed", err)
+            if (client.currentSession == null) {
+                _daemonStatus.value = DaemonStatus.Disconnected
+                _secondaryUsers.value = emptyList()
             }
+            return Result.failure(err)
+        }
+        val rawResult = HushProtocol.decodeRuleCleanupResult(res.getOrThrow().obj("data").orEmpty())
+        refreshSnapshot()
+        val resolvedLabels = resolveCleanedLabels(rawResult.cleanedLabels)
+        val finalResult = rawResult.copy(cleanedLabels = resolvedLabels)
+        HushLog.i(
+            "Guard",
+            "runRulesNow forceStopped=${finalResult.forceStoppedCount} softTrimmed=${finalResult.softTrimmedCount} " +
+                "stoppedUsers=${finalResult.stoppedUsersCount} skippedAudio=${finalResult.skippedAudioCount} " +
+                "freedKb=${finalResult.freedKb} labels=${finalResult.cleanedLabels.take(4)}",
+        )
+        return Result.success(finalResult)
+    }
+
+    private suspend fun resolveCleanedLabels(rawLabels: List<String>): List<String> {
+        if (rawLabels.isEmpty()) return emptyList()
+        if (labelCache.isEmpty()) {
+            loadInstalledUserApps()
+        }
+        return withContext(Dispatchers.IO) {
+            val pm = context.packageManager
+            val resolved = LinkedHashSet<String>(rawLabels.size)
+            for (raw in rawLabels) {
+                val trimmed = raw.trim()
+                if (trimmed.isEmpty()) continue
+                if (trimmed.startsWith("第二系统")) {
+                    resolved.add(trimmed)
+                    continue
+                }
+                val target = AppKey.decode(trimmed)
+                val baseLabel = labelCache[target.packageName]
+                    ?: runCatching {
+                        val ai = pm.getApplicationInfo(target.packageName, 0)
+                        pm.getApplicationLabel(ai).toString()
+                            .takeIf { it.isNotBlank() }
+                            ?.also { labelCache[target.packageName] = it }
+                    }.getOrNull()
+                    ?: target.packageName
+                val friendly = if (target.isDualSpace) "$baseLabel (双开)" else baseLabel
+                resolved.add(friendly)
+            }
+            resolved.toList()
         }
     }
 

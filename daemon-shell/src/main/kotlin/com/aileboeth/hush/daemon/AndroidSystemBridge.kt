@@ -250,7 +250,7 @@ class AndroidSystemBridge : SystemBridge {
         // BOTH user 0 and clone users (e.g. user 999). Join each block's PID against `ps` to isolate [userId].
         val out = execCommand(
             listOf("dumpsys", "meminfo", "-S", "-s", "--package", packageName),
-            timeoutMs = 5_000,
+            timeoutMs = 8_000,
         )
         val pidToUser = parsePsPidUsers(execCommand(listOf("ps", "-A", "-o", "USER,PID"), timeoutMs = 3_000))
         return parseMeminfoSummary(packageName, userId, out, pidToUserId = pidToUser)
@@ -307,6 +307,17 @@ class AndroidSystemBridge : SystemBridge {
             if (code == 0) anyTrimmed = true
         }
         return anyTrimmed || procs.isEmpty()
+    }
+
+    override fun killAllBackgroundProcesses(): Boolean {
+        val (code, out) = execCommandWithCode(listOf("am", "kill-all"), timeoutMs = 4_000)
+        if (code == 0) {
+            HushLog.i("Bridge", "am kill-all succeeded")
+        } else {
+            val detail = out.lineSequence().firstOrNull { it.isNotBlank() }?.take(120) ?: ""
+            HushLog.w("Bridge", "am kill-all failed rc=$code out=$detail")
+        }
+        return code == 0
     }
 
     override fun applyRestriction(packageName: String, restriction: AppRestriction, userId: Int): Boolean {
