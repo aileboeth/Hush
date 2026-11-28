@@ -29,6 +29,14 @@ interface SystemBridge {
     fun getActiveAudioPackages(): Set<String>
     fun getActiveAudioTargets(): Set<AppTarget> = getActiveAudioPackages().mapTo(LinkedHashSet()) { AppTarget(it, 0) }
 
+    /**
+     * Returns targets that should be automatically exempted when cleaning unclassified (`UNSET`)
+     * apps during one-tap deep cleanup: active foreground services (e.g. MCP servers, VPNs,
+     * navigation), perceptible/visible overlays, active Accessibility/NotificationListener/IME
+     * services, user-approved battery-unrestricted apps, and detectable system Recents-locked apps.
+     */
+    fun getProtectedActiveTargets(): Set<AppTarget> = emptySet()
+
     fun listUserPackages(): Set<String>
 
     /** Lists cloned/dual-space app instances installed in clone profiles (e.g., Xspace / MultiApp user 999). */

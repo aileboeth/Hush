@@ -321,8 +321,8 @@ object HushWidgetUpdater {
         }
         val firstLabel = sanitizeLabels(result.cleanedLabels).firstOrNull()
         val line2 = when {
-            firstLabel != null && total > 1 -> "${trimOrbAppName(firstLabel, 4)}等${total}项"
-            firstLabel != null -> trimOrbAppName(firstLabel, 6)
+            firstLabel != null && total > 1 -> "${trimOrbAppName(firstLabel, 3)}等${total}项"
+            firstLabel != null -> trimOrbAppName(firstLabel, 5)
             else -> "已清${total}项"
         }
         return line1 to line2
@@ -484,9 +484,7 @@ object HushWidgetUpdater {
                 }
                 views.setTextViewText(R.id.widget_orb_primary, primaryText)
                 views.setColor(R.id.widget_orb_primary, "setTextColor", R.color.widget_text_primary)
-                views.setViewVisibility(R.id.widget_orb_secondary, View.VISIBLE)
-                views.setTextViewText(R.id.widget_orb_secondary, context.getString(R.string.widget_clean_now_short))
-                views.setColor(R.id.widget_orb_secondary, "setTextColor", R.color.widget_text_secondary)
+                views.setViewVisibility(R.id.widget_orb_secondary, View.GONE)
             }
         }
 
@@ -1222,8 +1220,8 @@ object HushWidgetUpdater {
         }
 
         val line2 = when {
-            firstLabel != null && totalCount > 1 -> "${trimOrbAppName(firstLabel, 4)}等${totalCount}项"
-            firstLabel != null -> trimOrbAppName(firstLabel, 6)
+            firstLabel != null && totalCount > 1 -> "${trimOrbAppName(firstLabel, 3)}等${totalCount}项"
+            firstLabel != null -> trimOrbAppName(firstLabel, 5)
             totalCount > 0 -> "已清${totalCount}项"
             else -> "清理完成"
         }

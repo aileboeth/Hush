@@ -27,6 +27,7 @@ class PolicyEngineTest {
         var awake: Boolean = true
         var activeAudio: Set<String> = emptySet()
         var audioTargetsOverride: Set<AppTarget>? = null
+        var protectedActive: Set<AppTarget> = emptySet()
         var clonePackages: List<AppTarget> = emptyList()
         var memory: MemoryOverview = MemoryOverview(
             memTotalKb = 11_500_000L,
@@ -56,6 +57,7 @@ class PolicyEngineTest {
         override fun isScreenAwake(): Boolean = awake
         override fun getActiveAudioPackages(): Set<String> = activeAudio
         override fun getActiveAudioTargets(): Set<AppTarget> = audioTargetsOverride ?: super.getActiveAudioTargets()
+        override fun getProtectedActiveTargets(): Set<AppTarget> = protectedActive
         override fun listUserPackages(): Set<String> = runningPss.keys.filter { '@' !in it }.toSet()
         override fun listClonePackages(): List<AppTarget> = clonePackages
 
@@ -638,6 +640,8 @@ class PolicyEngineTest {
         bridge.runningPss["com.example.video"] = 1_100_000L
         bridge.runningPss["com.example.unset_big"] = 900_000L
         bridge.runningPss["com.example.unset_music"] = 350_000L
+        bridge.runningPss["com.mcp.server.violet"] = 280_000L
+        bridge.runningPss["com.example.locked_app"] = 320_000L
         bridge.runningPss["com.example.unset_clone@999"] = 450_000L
         bridge.runningPss["com.tencent.mm"] = 600_000L
         bridge.runningPss["com.tencent.mm@999"] = 500_000L
@@ -645,6 +649,13 @@ class PolicyEngineTest {
         bridge.runningPss["com.aileboeth.hush"] = 120_000L
         bridge.runningPss["com.android.systemui"] = 400_000L
         bridge.activeAudio = setOf("com.example.unset_music")
+        // Foreground-service (Violet MCP) & Recents-locked apps MUST be auto-protected when UNSET!
+        bridge.protectedActive = setOf(
+            AppTarget("com.mcp.server.violet", 0),
+            AppTarget("com.example.locked_app", 0),
+            // Explicit FORCE_STOP app still respects user's explicit rule even if listed here
+            AppTarget("com.example.video", 0),
+        )
         bridge.clonePackages = listOf(
             AppTarget("com.tencent.mm", 999),
             AppTarget("com.example.unset_clone", 999),
@@ -677,7 +688,8 @@ class PolicyEngineTest {
         assertEquals(2, res.softTrimmedCount) // com.tencent.mm + com.tencent.mm@999
         assertEquals(1, res.stoppedUsersCount) // user 10
         assertEquals(1, res.skippedAudioCount) // unset_music
-        assertEquals(1, bridge.killAllCalls)
+        // Global `am kill-all` must NEVER be called (would kill PROTECTED / locked / MCP workers!)
+        assertEquals(0, bridge.killAllCalls)
         // 1_100_000 + 900_000 + 450_000 + 240_000 + 200_000 + 750_000 = 3_640_000
         assertEquals(3_640_000L, res.freedKb)
 
@@ -698,9 +710,11 @@ class PolicyEngineTest {
         assertTrue(bridge.softTrimmed.containsAll(listOf("com.tencent.mm", "com.tencent.mm@999")))
         assertEquals(2, bridge.softTrimmed.size)
 
-        // Strict safety: foreground, active audio, PROTECTED, SOFT_TRIM (alive!), SELF_PACKAGE, systemui all survive
+        // Strict safety: foreground, active audio, Violet MCP FGS, Recents-locked, PROTECTED, SOFT_TRIM, SELF_PACKAGE, systemui all survive
         assertTrue(bridge.runningPss.containsKey("com.example.fg_unset"))
         assertTrue(bridge.runningPss.containsKey("com.example.unset_music"))
+        assertTrue(bridge.runningPss.containsKey("com.mcp.server.violet"))
+        assertTrue(bridge.runningPss.containsKey("com.example.locked_app"))
         assertTrue(bridge.runningPss.containsKey("com.example.vault"))
         assertTrue(bridge.runningPss.containsKey("com.tencent.mm"))
         assertTrue(bridge.runningPss.containsKey("com.tencent.mm@999"))
@@ -715,7 +729,6 @@ class PolicyEngineTest {
     @Test
     fun manualRunRulesNowQuickCleanUsesMaxRamDeltaAndCapsCleanedLabelsAtTwelve() {
         val bridge = FakeBridge()
-        bridge.killAllExtraFreedKb = 480_000L
 
         val engine = PolicyEngine(
             bridge = bridge,
@@ -729,20 +742,41 @@ class PolicyEngineTest {
             ),
         )
 
-        // 0 running apps, but `am kill-all` reclaims 480 MB of cached system RAM
-        val cacheOnly = engine.manualRunRulesNow().getOrThrow()
-        assertEquals(1, bridge.killAllCalls)
-        assertEquals(0, cacheOnly.totalAffectedCount)
-        assertEquals(480_000L, cacheOnly.freedKb)
-        assertTrue(cacheOnly.cleanedLabels.isEmpty())
+        // 0 running apps -> no global kill-all and 0 freed RAM
+        val idle = engine.manualRunRulesNow().getOrThrow()
+        assertEquals(0, bridge.killAllCalls)
+        assertEquals(0, idle.totalAffectedCount)
+        assertEquals(0L, idle.freedKb)
+        assertTrue(idle.cleanedLabels.isEmpty())
 
         // 15 running UNSET apps -> cleanedLabels sorted descending and capped at 12,
         // and deltaMemAvailableKb exceeding summedAppFreedKb wins via maxOf()
         for (i in 1..15) {
             bridge.runningPss["com.example.app$i"] = i * 10_000L
         }
-        bridge.killAllExtraFreedKb = 2_000_000L // > sum(10k..150k) = 1_200_000L
-        val many = engine.manualRunRulesNow().getOrThrow()
+        val baseMem = bridge.memory.memAvailableKb
+        val bridgeWithDelta = object : SystemBridge by bridge {
+            override fun forceStop(packageName: String, userId: Int): Boolean {
+                val ok = bridge.forceStop(packageName, userId)
+                if (ok) {
+                    bridge.memory = bridge.memory.copy(memAvailableKb = baseMem + 2_000_000L)
+                }
+                return ok
+            }
+        }
+        val deltaEngine = PolicyEngine(
+            bridge = bridgeWithDelta,
+            initialConfig = AppConfigSnapshot(
+                policy = PolicyConfig(
+                    enabled = false,
+                    autoStopSecondaryUsers = false,
+                    screenOffStopSecondaryUsers = false,
+                    quickCleanIncludeUnset = true,
+                ),
+            ),
+        )
+        val many = deltaEngine.manualRunRulesNow().getOrThrow()
+        assertEquals(0, bridge.killAllCalls)
         assertEquals(15, many.forceStoppedCount)
         assertEquals(2_000_000L, many.freedKb)
         assertEquals(12, many.cleanedLabels.size)

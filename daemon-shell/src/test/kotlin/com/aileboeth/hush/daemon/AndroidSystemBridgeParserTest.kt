@@ -214,4 +214,101 @@ class AndroidSystemBridgeParserTest {
         )
         assertEquals(setOf("com.tencent.mm", "com.taobao.taobao"), psPkgs[999])
     }
+
+    @Test
+    fun parsesProtectedForegroundServicesDozeWhitelistAndRecentsLocks() {
+        val procOut = """
+          *APP* UID 10345 ProcessRecord{abc123 30079:com.mcp.server.violet/u0a345}
+            oom: max=1001 curRaw=200 setRaw=200 cur=200 set=200
+            state: cur=FGS  set=FGS
+            hasForegroundServices=true
+          *APP* UID 10390 ProcessRecord{def456 31000:com.taobao.taobao/u0a390}
+            oom: max=1001 curRaw=900 setRaw=900 cur=900 set=900
+            state: cur=CCH  set=CCH
+          *APP* UID 10391 ProcessRecord{ghi789 31001:com.example.frozen_vis/u0a391}
+            oom: max=1001 curRaw=100 setRaw=100 cur=100 set=100
+            isFrozen=true
+          Process LRU list (sorted by oom_adj):
+            Proc # 0: fg   B/S/FGS  trm: 0 32000:com.github.kr328.clash/u0a350 (fg-service)
+            Proc # 1: vis  T/A/VIS  trm: 0 32001:com.example.pip/u0a351 (visible)
+            Proc # 2: svc  B/ /SVC  trm: 0 32002:com.ss.android.ugc.aweme/u0a352 (started-services)
+            Proc # 3: cch  B/ /CE   trm: 0 32003:com.xingin.xhs/u0a353 (cch-empty)
+        """.trimIndent()
+        val procProtected = AndroidSystemBridge.parseProtectedTargetsFromProcesses(procOut)
+        assertTrue(com.aileboeth.hush.contract.AppTarget("com.mcp.server.violet", 0) in procProtected)
+        assertTrue(com.aileboeth.hush.contract.AppTarget("com.github.kr328.clash", 0) in procProtected)
+        assertTrue(com.aileboeth.hush.contract.AppTarget("com.example.pip", 0) in procProtected)
+        assertFalse(com.aileboeth.hush.contract.AppTarget("com.taobao.taobao", 0) in procProtected)
+        assertFalse(com.aileboeth.hush.contract.AppTarget("com.ss.android.ugc.aweme", 0) in procProtected)
+        assertFalse(com.aileboeth.hush.contract.AppTarget("com.xingin.xhs", 0) in procProtected)
+        assertFalse(com.aileboeth.hush.contract.AppTarget("com.example.frozen_vis", 0) in procProtected)
+
+        val svcOut = """
+          * ServiceRecord{a1b2c3d u0 com.mcp.server.violet/.server.McpServerService}
+            app=ProcessRecord{abc123 30079:com.mcp.server.violet/u0a345}
+            isForeground=true foregroundId=1
+          * ServiceRecord{e4f5a6b u0 com.example.vpn/.MyVpnService}
+            permission=android.permission.BIND_VPN_SERVICE
+            app=ProcessRecord{fff111 40000:com.example.vpn/u0a400}
+          * ServiceRecord{deadbeef u0 com.example.stopped/.DeadVpn}
+            permission=android.permission.BIND_VPN_SERVICE
+            app=null
+          * ServiceRecord{c0ffee u0 com.taobao.taobao/.IdleSyncService}
+            app=ProcessRecord{bbb222 41000:com.taobao.taobao/u0a390}
+            isForeground=false
+        """.trimIndent()
+        val svcProtected = AndroidSystemBridge.parseProtectedTargetsFromServices(svcOut)
+        assertTrue(com.aileboeth.hush.contract.AppTarget("com.mcp.server.violet", 0) in svcProtected)
+        assertTrue(com.aileboeth.hush.contract.AppTarget("com.example.vpn", 0) in svcProtected)
+        assertFalse(com.aileboeth.hush.contract.AppTarget("com.example.stopped", 0) in svcProtected)
+        assertFalse(com.aileboeth.hush.contract.AppTarget("com.taobao.taobao", 0) in svcProtected)
+
+        val secureUtil = """
+            com.example.gkd/.service.A11yService:com.example.auto/.AccService
+            ---
+            com.mcp.server.violet/.server.MediaListenerService
+            ---
+            com.tencent.wetype/.plugin.hld.WxImeService
+            ---
+            null
+        """.trimIndent()
+        val utilProtected = AndroidSystemBridge.parseSecureServicePackages(secureUtil)
+        assertTrue(com.aileboeth.hush.contract.AppTarget("com.example.gkd", 0) in utilProtected)
+        assertTrue(com.aileboeth.hush.contract.AppTarget("com.mcp.server.violet", 0) in utilProtected)
+        assertTrue(com.aileboeth.hush.contract.AppTarget("com.tencent.wetype", 0) in utilProtected)
+
+        val dozeOut = """
+            system-excidle,com.android.providers.downloads,10001
+            system,com.vivo.appstore,10055
+            user,com.mcp.server.violet,10345
+            user,com.tencent.mm,99910200
+        """.trimIndent()
+        val dozeProtected = AndroidSystemBridge.parseUserDozeWhitelist(dozeOut)
+        assertTrue(com.aileboeth.hush.contract.AppTarget("com.mcp.server.violet", 0) in dozeProtected)
+        assertTrue(com.aileboeth.hush.contract.AppTarget("com.tencent.mm", 999) in dozeProtected)
+        assertFalse(com.aileboeth.hush.contract.AppTarget("com.vivo.appstore", 0) in dozeProtected)
+
+        val recentsOut = """
+          * Recent #0: Task{a1b2 #101 type=standard A=10345:com.mcp.server.violet U=0}
+            userId=0 realActivity=com.mcp.server.violet/.MainActivity
+            isLocked=true
+          * Recent #1: Task{c3d4 #102 type=standard A=10390:com.taobao.taobao U=0}
+            userId=0 realActivity=com.taobao.taobao/.MainActivity
+            screenLocked=true isLocked=false
+        """.trimIndent()
+        val recentsLocked = AndroidSystemBridge.parseRecentsLockedTargets(recentsOut)
+        assertTrue(com.aileboeth.hush.contract.AppTarget("com.mcp.server.violet", 0) in recentsLocked)
+        assertFalse(com.aileboeth.hush.contract.AppTarget("com.taobao.taobao", 0) in recentsLocked)
+
+        val settingsOut = """
+            lock_screen_owner_info=com.example.notlocked
+            speedup_white_list=com.mcp.server.violet;com.example.keepme
+            vivo_recent_lock_apps=["com.example.locked2"]
+        """.trimIndent()
+        val settingsLocked = AndroidSystemBridge.parseSettingsRecentsLockPackages(settingsOut)
+        assertTrue(com.aileboeth.hush.contract.AppTarget("com.mcp.server.violet", 0) in settingsLocked)
+        assertTrue(com.aileboeth.hush.contract.AppTarget("com.example.keepme", 0) in settingsLocked)
+        assertTrue(com.aileboeth.hush.contract.AppTarget("com.example.locked2", 0) in settingsLocked)
+        assertFalse(com.aileboeth.hush.contract.AppTarget("com.example.notlocked", 0) in settingsLocked)
+    }
 }

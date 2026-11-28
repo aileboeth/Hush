@@ -162,6 +162,7 @@ class DaemonRpcServerTest {
         val runningPss = linkedMapOf(
             "com.example.shop" to 500_000L,
             "com.example.unset_news" to 750_000L,
+            "com.mcp.server.violet" to 260_000L,
             "com.example.audio" to 300_000L,
             "com.tencent.mm" to 600_000L,
             "com.example.vault" to 180_000L,
@@ -179,6 +180,7 @@ class DaemonRpcServerTest {
             override fun getForegroundPackage() = "com.example.fg"
             override fun isScreenAwake() = true
             override fun getActiveAudioPackages() = setOf("com.example.audio")
+            override fun getProtectedActiveTargets() = setOf(com.aileboeth.hush.contract.AppTarget("com.mcp.server.violet", 0))
             override fun listUserPackages() = runningPss.keys.toSet()
             override fun samplePackage(packageName: String, userId: Int): AppRuntimeSample {
                 val pss = if (userId == 0) runningPss[packageName] ?: 0L else 0L
@@ -264,7 +266,8 @@ class DaemonRpcServerTest {
                 assertEquals(1, data.intVal("stoppedUsersCount")) // user 10
                 assertEquals(1, data.intVal("skippedAudioCount")) // audio
                 assertEquals(500_000L + 750_000L + 240_000L + 820_000L, data.longVal("freedKb"))
-                assertEquals(1, killAllCalls)
+                assertEquals(0, killAllCalls)
+                assertTrue(runningPss.containsKey("com.mcp.server.violet"))
                 assertTrue(runningPss.containsKey("com.example.vault"))
                 assertTrue(runningPss.containsKey("com.example.fg"))
 
@@ -317,7 +320,7 @@ class DaemonRpcServerTest {
                 assertEquals(0, strictDecoded.forceStoppedCount)
                 assertEquals(1, strictDecoded.softTrimmedCount) // tencent.mm trimmed again
                 assertTrue(runningPss.containsKey("com.example.unset_later"))
-                assertEquals(1, killAllCalls)
+                assertEquals(0, killAllCalls)
             }
         } finally {
             server.stop()

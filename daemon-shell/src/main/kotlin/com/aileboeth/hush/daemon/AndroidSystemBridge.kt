@@ -139,6 +139,65 @@ class AndroidSystemBridge : SystemBridge {
         return activeNonFrozen
     }
 
+    override fun getProtectedActiveTargets(): Set<AppTarget> {
+        val result = LinkedHashSet<AppTarget>()
+
+        // 1. Active foreground services & high-priority perceptible/visible processes (adj <= 200)
+        val procOut = execCommand(listOf("dumpsys", "activity", "processes"), timeoutMs = 4_000)
+        val fromProcesses = parseProtectedTargetsFromProcesses(procOut)
+        result.addAll(fromProcesses)
+
+        // 2. Active ForegroundService / VPN / Accessibility / NotificationListener / IME services
+        val svcOut = execCommand(listOf("dumpsys", "activity", "services"), timeoutMs = 4_000)
+        val fromServices = parseProtectedTargetsFromServices(svcOut)
+        result.addAll(fromServices)
+
+        // 3. System-configured active utilities (Accessibility, NotificationListener, IME, Always-On VPN)
+        //    and OEM Recents-locked / speedup-whitelist keys in system/secure settings
+        val secureUtilOut = execCommand(
+            listOf(
+                "sh",
+                "-c",
+                "settings get secure enabled_accessibility_services; echo ---; " +
+                    "settings get secure enabled_notification_listeners; echo ---; " +
+                    "settings get secure default_input_method; echo ---; " +
+                    "settings get secure always_on_vpn_app",
+            ),
+            timeoutMs = 3_000,
+        )
+        val fromSecureUtils = parseSecureServicePackages(secureUtilOut)
+        result.addAll(fromSecureUtils)
+
+        // 4. User-approved battery-optimization unrestricted apps (`user,<pkg>,<uid>`)
+        val dozeOut = execCommand(listOf("dumpsys", "deviceidle", "whitelist"), timeoutMs = 2_500)
+        val fromDoze = parseUserDozeWhitelist(dozeOut)
+        result.addAll(fromDoze)
+
+        // 5. Best-effort OEM Recents-locked apps across AOSP / OriginOS / MIUI / ColorOS
+        val recentsOut = execCommand(listOf("dumpsys", "activity", "recents"), timeoutMs = 3_000)
+        val fromRecents = parseRecentsLockedTargets(recentsOut)
+        result.addAll(fromRecents)
+
+        val settingsOut = execCommand(
+            listOf("sh", "-c", "settings list system; settings list secure"),
+            timeoutMs = 3_000,
+        )
+        val fromSettingsLock = parseSettingsRecentsLockPackages(settingsOut)
+        result.addAll(fromSettingsLock)
+
+        val rmsOut = execCommand(listOf("dumpsys", "rms"), timeoutMs = 1_500)
+        val fromRms = parseRmsLockedPackages(rmsOut)
+        result.addAll(fromRms)
+
+        HushLog.i(
+            "Bridge",
+            "Auto-protected active targets total=${result.size} " +
+                "(proc=${fromProcesses.size} svc=${fromServices.size} util=${fromSecureUtils.size} " +
+                "doze=${fromDoze.size} recents=${fromRecents.size} settings=${fromSettingsLock.size} rms=${fromRms.size})",
+        )
+        return result
+    }
+
     override fun listUserPackages(): Set<String> {
         val out = execCommand(listOf("pm", "list", "packages", "-3", "--user", "0"), timeoutMs = 5000)
         val result = LinkedHashSet<String>()
@@ -613,6 +672,20 @@ class AndroidSystemBridge : SystemBridge {
         private val USER_IN_LINE_REGEX = Regex("""\(user (\d+)\)""")
         private val STANDBY_LINE_REGEX = Regex("""^\s*([a-zA-Z0-9_.]+)\s*[:=]\s*(\d+)""")
         private val PROC_RECORD_REGEX = Regex("""\b\d+:([a-zA-Z0-9_.:-]+)/u(\d+)a\d+\b""")
+        private val SERVICE_RECORD_REGEX = Regex("""ServiceRecord\{[^\n]*?\bu(\d+)\s+([a-zA-Z0-9_.]+)/""")
+        private val OOM_CUR_REGEX = Regex("""\b(?:cur|curRaw|curAdj)=(-?\d+)\b""")
+        private val PROC_STATE_HIGH_REGEX = Regex("""\bcur=(PERS|PERSU|TOP|BTOP|FGS|BFGS|IMPF|VIS|PER)\b""")
+        private val LRU_STATE_HIGH_REGEX = Regex("""/(PERS|PERSU|TOP|BTOP|FGS|BFGS|IMPF|VIS|PER)\b""")
+        private val DOZE_USER_LINE_REGEX = Regex("""^\s*user,([a-zA-Z][a-zA-Z0-9_.]*),(\d+)""")
+        private val PACKAGE_NAME_EXACT_REGEX = Regex("""^[a-zA-Z][a-zA-Z0-9_]*(?:\.[a-zA-Z0-9_]+)+$""")
+        private val PACKAGE_TOKEN_REGEX = Regex("""\b[a-zA-Z][a-zA-Z0-9_]*(?:\.[a-zA-Z0-9_]+)+\b""")
+        private val RECENTS_USER_REGEX = Regex("""(?:\buserId=|\bu)(\d+)\b""")
+        private val RECENTS_PKG_REGEX = Regex("""(?:realActivity|origActivity|baseActivity|topActivity|cmp)=([a-zA-Z][a-zA-Z0-9_.]*)/""")
+        private val RECENTS_AFFINITY_REGEX = Regex("""\baffinity=\d+:([a-zA-Z][a-zA-Z0-9_.]*)\b""")
+        private val RECENTS_LOCKED_FLAG_REGEX = Regex(
+            """(?:^|[\s,{])(?:isLocked|mLocked|mIsLocked|isRecentLocked|recentLocked|taskLocked|isTaskLocked|mTaskLocked|locked)=true\b|\bmLockTaskModeState=[12]\b|\blockTaskMode=(?:LOCKED|PINNED)\b""",
+            RegexOption.IGNORE_CASE,
+        )
 
         internal fun isCloneUser(userId: Int, name: String, flags: Int, isManaged: Boolean): Boolean {
             if (userId <= 0 || isManaged) return false
@@ -842,6 +915,289 @@ class AndroidSystemBridge : SystemBridge {
             line.contains("isFrozen=true") ||
                 line.contains("mFrozen=true") ||
                 line.contains("frozen=true")
+
+        internal fun parseProtectedTargetsFromProcesses(output: String): Set<AppTarget> {
+            val protectedTargets = LinkedHashSet<AppTarget>()
+            val lruProtectedTargets = LinkedHashSet<AppTarget>()
+            val frozenTargets = HashSet<AppTarget>()
+
+            var curTarget: AppTarget? = null
+            var curFrozen = false
+            var curHasFgs = false
+            var curHighPriority = false
+
+            fun flushBlock() {
+                val target = curTarget ?: return
+                if (curFrozen) {
+                    frozenTargets.add(target)
+                }
+                if (curHasFgs || (!curFrozen && curHighPriority)) {
+                    protectedTargets.add(target)
+                }
+                curTarget = null
+                curFrozen = false
+                curHasFgs = false
+                curHighPriority = false
+            }
+
+            for (line in output.lineSequence()) {
+                val trimmed = line.trim()
+                if (trimmed.startsWith("*APP*")) {
+                    flushBlock()
+                    val pm = PROC_RECORD_REGEX.find(line)
+                    if (pm != null) {
+                        val pkg = pm.groupValues[1].substringBefore(':')
+                        val uid = pm.groupValues[2].toIntOrNull() ?: 0
+                        if (pkg.contains('.')) {
+                            curTarget = AppTarget(pkg, uid)
+                            if (containsFrozenTrue(line)) curFrozen = true
+                        }
+                    }
+                    continue
+                }
+                if (trimmed.startsWith("Proc #")) {
+                    flushBlock()
+                    val pm = PROC_RECORD_REGEX.find(line) ?: continue
+                    val pkg = pm.groupValues[1].substringBefore(':')
+                    val uid = pm.groupValues[2].toIntOrNull() ?: 0
+                    if (!pkg.contains('.')) continue
+                    val target = AppTarget(pkg, uid)
+                    if (containsFrozenTrue(line)) {
+                        frozenTargets.add(target)
+                    } else if (line.contains("(fg-service)") || LRU_STATE_HIGH_REGEX.containsMatchIn(line)) {
+                        lruProtectedTargets.add(target)
+                    }
+                    continue
+                }
+                if (curTarget != null) {
+                    if (containsFrozenTrue(line)) {
+                        curFrozen = true
+                    }
+                    if (line.contains("hasForegroundServices=true") ||
+                        line.contains("mHasForegroundServices=true") ||
+                        line.contains("fgServices=true")
+                    ) {
+                        curHasFgs = true
+                    }
+                    if (!curHighPriority) {
+                        if (trimmed.startsWith("oom:") || line.contains("curAdj=")) {
+                            val matches = OOM_CUR_REGEX.findAll(line).toList()
+                            val adj = matches.firstOrNull { it.value.startsWith("cur=") }?.groupValues?.get(1)?.toIntOrNull()
+                                ?: matches.firstOrNull()?.groupValues?.get(1)?.toIntOrNull()
+                            if (adj != null && adj <= 200) {
+                                curHighPriority = true
+                            }
+                        } else if (PROC_STATE_HIGH_REGEX.containsMatchIn(line)) {
+                            curHighPriority = true
+                        }
+                    }
+                }
+            }
+            flushBlock()
+
+            for (t in lruProtectedTargets) {
+                if (t !in frozenTargets) {
+                    protectedTargets.add(t)
+                }
+            }
+            return protectedTargets
+        }
+
+        internal fun parseProtectedTargetsFromServices(output: String): Set<AppTarget> {
+            val result = LinkedHashSet<AppTarget>()
+            var curTarget: AppTarget? = null
+            var curIsForeground = false
+            var curHasLiveApp = false
+            var curCriticalBound = false
+
+            fun flush() {
+                val target = curTarget ?: return
+                if (curIsForeground || (curHasLiveApp && curCriticalBound)) {
+                    result.add(target)
+                }
+                curTarget = null
+                curIsForeground = false
+                curHasLiveApp = false
+                curCriticalBound = false
+            }
+
+            for (line in output.lineSequence()) {
+                val trimmed = line.trim()
+                if (trimmed.startsWith("* ServiceRecord{")) {
+                    flush()
+                    val m = SERVICE_RECORD_REGEX.find(line)
+                    if (m != null) {
+                        val uid = m.groupValues[1].toIntOrNull() ?: 0
+                        val pkg = m.groupValues[2]
+                        if (pkg.contains('.')) {
+                            curTarget = AppTarget(pkg, uid)
+                        }
+                    }
+                    continue
+                }
+                if (curTarget == null) continue
+                if (line.contains("isForeground=true")) {
+                    curIsForeground = true
+                }
+                if (line.contains("app=ProcessRecord{")) {
+                    curHasLiveApp = true
+                }
+                if (line.contains("BIND_VPN_SERVICE") ||
+                    line.contains("android.net.VpnService") ||
+                    line.contains("BIND_ACCESSIBILITY_SERVICE") ||
+                    line.contains("AccessibilityService") ||
+                    line.contains("BIND_NOTIFICATION_LISTENER_SERVICE") ||
+                    line.contains("NotificationListenerService") ||
+                    line.contains("BIND_INPUT_METHOD") ||
+                    line.contains("BIND_WALLPAPER") ||
+                    line.contains("BIND_DEVICE_ADMIN")
+                ) {
+                    curCriticalBound = true
+                }
+            }
+            flush()
+            return result
+        }
+
+        internal fun parseSecureServicePackages(output: String): Set<AppTarget> {
+            val result = LinkedHashSet<AppTarget>()
+            for (token in output.split('\n', '\r', ':', ',', ';', ' ', '\t')) {
+                val trimmed = token.trim()
+                if (trimmed.isEmpty() || trimmed == "null" || trimmed == "---") continue
+                val pkg = trimmed.substringBefore('/').trim()
+                if (PACKAGE_NAME_EXACT_REGEX.matches(pkg)) {
+                    result.add(AppTarget(pkg, 0))
+                }
+            }
+            return result
+        }
+
+        internal fun parseUserDozeWhitelist(output: String): Set<AppTarget> {
+            val result = LinkedHashSet<AppTarget>()
+            for (line in output.lineSequence()) {
+                val m = DOZE_USER_LINE_REGEX.find(line) ?: continue
+                val pkg = m.groupValues[1]
+                val uid = m.groupValues[2].toIntOrNull() ?: 0
+                val userId = if (uid >= PER_USER_RANGE) uid / PER_USER_RANGE else 0
+                if (PACKAGE_NAME_EXACT_REGEX.matches(pkg)) {
+                    result.add(AppTarget(pkg, userId))
+                }
+            }
+            return result
+        }
+
+        internal fun parseRecentsLockedTargets(output: String): Set<AppTarget> {
+            val result = LinkedHashSet<AppTarget>()
+            var curPkg: String? = null
+            var curUserId = 0
+            var curLocked = false
+
+            fun flush() {
+                val pkg = curPkg
+                if (curLocked && pkg != null && PACKAGE_NAME_EXACT_REGEX.matches(pkg)) {
+                    result.add(AppTarget(pkg, curUserId))
+                }
+                curPkg = null
+                curUserId = 0
+                curLocked = false
+            }
+
+            for (line in output.lineSequence()) {
+                val trimmed = line.trim()
+                if (trimmed.startsWith("* Recent #") || trimmed.startsWith("* Task{")) {
+                    flush()
+                }
+                if (curPkg == null) {
+                    curPkg = RECENTS_PKG_REGEX.find(line)?.groupValues?.get(1)
+                        ?: RECENTS_AFFINITY_REGEX.find(line)?.groupValues?.get(1)
+                }
+                val um = RECENTS_USER_REGEX.find(line)
+                if (um != null && (line.contains("userId=") || line.contains("Task{") || line.contains("ActivityRecord{"))) {
+                    curUserId = um.groupValues[1].toIntOrNull() ?: curUserId
+                }
+                if (RECENTS_LOCKED_FLAG_REGEX.containsMatchIn(line)) {
+                    curLocked = true
+                }
+            }
+            flush()
+            return result
+        }
+
+        internal fun parseSettingsRecentsLockPackages(output: String): Set<AppTarget> {
+            val result = LinkedHashSet<AppTarget>()
+            for (line in output.lineSequence()) {
+                val eq = line.indexOf('=')
+                if (eq <= 0) continue
+                val key = line.substring(0, eq).trim()
+                val value = line.substring(eq + 1).trim()
+                if (value.isEmpty() || value == "null" || value == "0" || value == "1") continue
+                if (!isRecentsLockSettingsKey(key)) continue
+                for (m in PACKAGE_TOKEN_REGEX.findAll(value)) {
+                    val pkg = m.value
+                    if (!pkg.startsWith("android.") && pkg.contains('.')) {
+                        result.add(AppTarget(pkg, 0))
+                    }
+                }
+            }
+            return result
+        }
+
+        private fun isRecentsLockSettingsKey(rawKey: String): Boolean {
+            val k = rawKey.lowercase()
+            if (k.contains("screen_lock") ||
+                k.contains("lockscreen") ||
+                k.contains("lock_screen") ||
+                k.contains("keyguard") ||
+                k.contains("pattern") ||
+                k.contains("password") ||
+                k.contains("fingerprint") ||
+                k.contains("biometric") ||
+                k.contains("privacy") ||
+                k.contains("timeout")
+            ) {
+                return false
+            }
+            if (k.contains("recent") && (k.contains("lock") || k.contains("white") || k.contains("keep") || k.contains("protect"))) {
+                return true
+            }
+            if (k.contains("upslide") && (k.contains("lock") || k.contains("white"))) {
+                return true
+            }
+            return k.contains("speedup_white") ||
+                k.contains("clean_white") ||
+                k.contains("memory_white") ||
+                k.contains("mem_white") ||
+                k.contains("clear_white") ||
+                k.contains("kill_white") ||
+                k.contains("locked_task") ||
+                k.contains("lock_task_app") ||
+                k.contains("lock_recent") ||
+                k.contains("vivo_lock_app") ||
+                k.contains("recents_locked") ||
+                k.contains("miui_recents_locked")
+        }
+
+        internal fun parseRmsLockedPackages(output: String): Set<AppTarget> {
+            if (output.isBlank()) return emptySet()
+            val result = LinkedHashSet<AppTarget>()
+            for (line in output.lineSequence()) {
+                val lower = line.lowercase()
+                val isLockLine = (lower.contains("recent") && lower.contains("lock")) ||
+                    lower.contains("lockapp") ||
+                    lower.contains("lockedapp") ||
+                    lower.contains("locked_app") ||
+                    (lower.contains("speedup") && lower.contains("white")) ||
+                    (lower.contains("clean") && lower.contains("white"))
+                if (!isLockLine) continue
+                for (m in PACKAGE_TOKEN_REGEX.findAll(line)) {
+                    val pkg = m.value
+                    if (!pkg.startsWith("android.") && !pkg.startsWith("com.vivo.rms")) {
+                        result.add(AppTarget(pkg, 0))
+                    }
+                }
+            }
+            return result
+        }
 
         internal fun parseKeyValueKbFile(path: String): Map<String, Long> {
             val file = File(path)

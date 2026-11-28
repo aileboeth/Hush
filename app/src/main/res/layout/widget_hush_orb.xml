@@ -1,85 +1,98 @@
 <?xml version="1.0" encoding="utf-8"?>
 <FrameLayout xmlns:android="http://schemas.android.com/apk/res/android"
-    android:id="@+id/widget_orb_root"
+    android:id="@+id/widget_orb_outer"
     android:layout_width="match_parent"
     android:layout_height="match_parent"
-    android:background="@drawable/widget_orb_card_bg"
-    android:padding="4dp">
+    android:clipChildren="false"
+    android:clipToPadding="false"
+    android:paddingBottom="14dp">
 
-    <!-- Subtle online / offline indicator dot in top-right corner -->
-    <ImageView
-        android:id="@+id/widget_orb_dot"
-        android:layout_width="6dp"
-        android:layout_height="6dp"
-        android:layout_gravity="top|end"
-        android:layout_marginTop="3dp"
-        android:layout_marginEnd="3dp"
-        android:contentDescription="@null"
-        android:src="@drawable/widget_dot_gray" />
+    <!-- Standard app-icon-sized squircle card (58dp x 58dp, matching adjacent launcher icons) -->
+    <FrameLayout
+        android:id="@+id/widget_orb_root"
+        android:layout_width="58dp"
+        android:layout_height="58dp"
+        android:layout_gravity="center"
+        android:background="@drawable/widget_orb_card_bg"
+        android:padding="3dp">
 
-    <LinearLayout
-        android:layout_width="match_parent"
-        android:layout_height="match_parent"
-        android:gravity="center"
-        android:orientation="vertical">
-
-        <!-- Circular pulse orb badge (idle blue / cleaning spinner / emerald check) -->
-        <FrameLayout
-            android:id="@+id/widget_orb_badge"
-            android:layout_width="30dp"
-            android:layout_height="30dp"
-            android:background="@drawable/widget_orb_circle_bg">
-
-            <ImageView
-                android:id="@+id/widget_orb_icon"
-                android:layout_width="16dp"
-                android:layout_height="16dp"
-                android:layout_gravity="center"
-                android:contentDescription="@string/widget_clean_now_short"
-                android:scaleType="fitCenter"
-                android:src="@drawable/ic_tile_hush_clean" />
-
-            <ProgressBar
-                android:id="@+id/widget_orb_progress"
-                style="@android:style/Widget.Material.ProgressBar.Small"
-                android:layout_width="20dp"
-                android:layout_height="20dp"
-                android:layout_gravity="center"
-                android:indeterminate="true"
-                android:indeterminateTint="@color/widget_accent_blue"
-                android:visibility="gone" />
-        </FrameLayout>
-
-        <!-- Primary line: compact live RAM ("5.4G"), "清理中", or freed ("+1.2G") -->
-        <TextView
-            android:id="@+id/widget_orb_primary"
-            android:layout_width="match_parent"
-            android:layout_height="wrap_content"
+        <!-- Subtle online / offline indicator dot in top-right corner -->
+        <ImageView
+            android:id="@+id/widget_orb_dot"
+            android:layout_width="5dp"
+            android:layout_height="5dp"
+            android:layout_gravity="top|end"
             android:layout_marginTop="2dp"
-            android:ellipsize="end"
-            android:fontFamily="sans-serif-medium"
-            android:gravity="center"
-            android:includeFontPadding="false"
-            android:maxLines="1"
-            android:text="@string/widget_pending_activation"
-            android:textColor="@color/widget_text_primary"
-            android:textSize="10.5sp"
-            android:textStyle="bold" />
+            android:layout_marginEnd="2dp"
+            android:contentDescription="@null"
+            android:src="@drawable/widget_dot_gray" />
 
-        <!-- Secondary line: "一键清理" or cleaned app summary ("抖音等5项") -->
-        <TextView
-            android:id="@+id/widget_orb_secondary"
+        <LinearLayout
             android:layout_width="match_parent"
-            android:layout_height="wrap_content"
-            android:layout_marginTop="1dp"
-            android:ellipsize="end"
-            android:fontFamily="sans-serif-medium"
+            android:layout_height="match_parent"
             android:gravity="center"
-            android:includeFontPadding="false"
-            android:maxLines="1"
-            android:text="@string/widget_clean_now_short"
-            android:textColor="@color/widget_text_secondary"
-            android:textSize="8.5sp" />
-    </LinearLayout>
+            android:orientation="vertical">
+
+            <!-- Circular pulse orb badge (idle blue / cleaning spinner / emerald check) -->
+            <FrameLayout
+                android:id="@+id/widget_orb_badge"
+                android:layout_width="25dp"
+                android:layout_height="25dp"
+                android:background="@drawable/widget_orb_circle_bg">
+
+                <ImageView
+                    android:id="@+id/widget_orb_icon"
+                    android:layout_width="13dp"
+                    android:layout_height="13dp"
+                    android:layout_gravity="center"
+                    android:contentDescription="@string/widget_clean_now_short"
+                    android:scaleType="fitCenter"
+                    android:src="@drawable/ic_tile_hush_clean" />
+
+                <ProgressBar
+                    android:id="@+id/widget_orb_progress"
+                    style="@android:style/Widget.Material.ProgressBar.Small"
+                    android:layout_width="16dp"
+                    android:layout_height="16dp"
+                    android:layout_gravity="center"
+                    android:indeterminate="true"
+                    android:indeterminateTint="@color/widget_accent_blue"
+                    android:visibility="gone" />
+            </FrameLayout>
+
+            <!-- Primary line: compact live RAM ("5.5G"), "清理中", or freed ("+1.2G") -->
+            <TextView
+                android:id="@+id/widget_orb_primary"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="2dp"
+                android:ellipsize="end"
+                android:fontFamily="sans-serif-medium"
+                android:gravity="center"
+                android:includeFontPadding="false"
+                android:maxLines="1"
+                android:text="@string/widget_pending_activation"
+                android:textColor="@color/widget_text_primary"
+                android:textSize="9.5sp"
+                android:textStyle="bold" />
+
+            <!-- Secondary line: shown strictly during 10s celebration state ("抖音等5项") -->
+            <TextView
+                android:id="@+id/widget_orb_secondary"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="1dp"
+                android:ellipsize="end"
+                android:fontFamily="sans-serif-medium"
+                android:gravity="center"
+                android:includeFontPadding="false"
+                android:maxLines="1"
+                android:text="@string/widget_clean_now_short"
+                android:textColor="@color/widget_text_secondary"
+                android:textSize="7.5sp"
+                android:visibility="gone" />
+        </LinearLayout>
+
+    </FrameLayout>
 
 </FrameLayout>

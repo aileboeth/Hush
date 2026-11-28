@@ -146,7 +146,7 @@ fun PoliciesScreen(
                     AppleInsetDivider()
                     AppleSwitchRow(
                         title = "一键清理包含未分类应用",
-                        subtitle = "像系统多任务「×」一样清掉未分类后台并刷清缓存；常驻保护、保消息组与音频免杀不受影响",
+                        subtitle = "清理闲置的未分类后台；自动保护前台服务（如 MCP / VPN）、通知监听、系统上锁与免电池优化应用、常驻保护、保消息组及音频",
                         checked = policy.quickCleanIncludeUnset,
                         onCheckedChange = { onUpdatePolicy(policy.copy(quickCleanIncludeUnset = it), true) },
                     )
@@ -375,7 +375,7 @@ fun PoliciesScreen(
                 AppleGroupedCard {
                     AppleNavActionRow(
                         title = "添加单格清理组件 (1×1)",
-                        trailing = "桌面图标大小 · 动画清理",
+                        trailing = "标准图标大小 · 动画清理",
                         onClick = {
                             if (!HushWidgetUpdater.requestPinOrbWidget(context)) {
                                 onNotice(pinFallbackHint)

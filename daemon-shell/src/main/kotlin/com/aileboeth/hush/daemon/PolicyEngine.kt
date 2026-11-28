@@ -335,11 +335,12 @@ class PolicyEngine(
      * Immediately executes all configured cleanup rules (FORCE_STOP, SOFT_TRIM, and full secondary users)
      * regardless of [PolicyConfig.enabled], background timeouts, or soft-trim cooldowns.
      *
-     * When [PolicyConfig.quickCleanIncludeUnset] is true, also force-stops running unclassified (`UNSET`)
-     * third-party primary & clone apps and flushes remaining cached background processes via `am kill-all`
-     * (matching system Recents "×"), while strictly protecting the live foreground app, system-protected
-     * packages, [SafetyGuardrails.SELF_PACKAGE], `PROTECTED` tier, `SOFT_TRIM` tier (trimmed only, never
-     * force-stopped), and active audio apps when [PolicyConfig.exemptActiveAudio] is enabled.
+     * When [PolicyConfig.quickCleanIncludeUnset] is true, also force-stops idle running unclassified
+     * (`UNSET`) third-party primary & clone apps while strictly protecting the live foreground app,
+     * system-protected packages, [SafetyGuardrails.SELF_PACKAGE], `PROTECTED` tier, `SOFT_TRIM` tier
+     * (trimmed only, never force-stopped), active audio apps when [PolicyConfig.exemptActiveAudio] is
+     * enabled, and active foreground-service / VPN / Accessibility / NotificationListener / IME /
+     * battery-unrestricted / system Recents-locked apps (never invoking global `am kill-all`).
      */
     fun manualRunRulesNow(): Result<RuleCleanupResult> {
         val snap = config
@@ -363,12 +364,18 @@ class PolicyEngine(
             candidates[target] = group
         }
 
+        var skippedAutoProtectedCount = 0
         if (policy.quickCleanIncludeUnset) {
+            val autoProtected = bridge.getProtectedActiveTargets()
             for (pkg in bridge.listUserPackages()) {
                 if (pkg.isBlank() || '@' in pkg) continue
                 if (pkg == SafetyGuardrails.SELF_PACKAGE || SafetyGuardrails.isSystemProtected(pkg)) continue
                 val target = AppTarget(pkg, 0)
                 if (target !in effectiveGroups) {
+                    if (target in autoProtected) {
+                        skippedAutoProtectedCount++
+                        continue
+                    }
                     candidates[target] = AppGroup.FORCE_STOP
                 }
             }
@@ -378,6 +385,10 @@ class PolicyEngine(
                     continue
                 }
                 if (clone !in effectiveGroups) {
+                    if (clone in autoProtected) {
+                        skippedAutoProtectedCount++
+                        continue
+                    }
                     candidates[clone] = AppGroup.FORCE_STOP
                 }
             }
@@ -462,8 +473,7 @@ class PolicyEngine(
         }
 
         var freedKb = summedAppFreedKb
-        if (policy.quickCleanIncludeUnset) {
-            bridge.killAllBackgroundProcesses()
+        if (policy.quickCleanIncludeUnset && (forceStoppedCount > 0 || softTrimmedCount > 0)) {
             val memAfterApps = bridge.readMemoryOverview()
             val deltaMemAvailableKb = if (memBeforeApps != null) {
                 (memAfterApps.memAvailableKb - memBeforeApps.memAvailableKb).coerceAtLeast(0L)
@@ -515,7 +525,8 @@ class PolicyEngine(
             "Policy",
             "Manual run-rules-now includeUnset=${policy.quickCleanIncludeUnset} " +
                 "forceStopped=$forceStoppedCount softTrimmed=$softTrimmedCount " +
-                "stoppedUsers=$stoppedUsersCount skippedAudio=$skippedAudioCount freedKb=$freedKb",
+                "stoppedUsers=$stoppedUsersCount skippedAudio=$skippedAudioCount " +
+                "skippedAutoProtected=$skippedAutoProtectedCount freedKb=$freedKb",
         )
         return Result.success(
             RuleCleanupResult(
