@@ -8,6 +8,16 @@ import com.aileboeth.hush.contract.SecondaryUserInfo
 import com.aileboeth.hush.contract.StandbyBucket
 
 /**
+ * Point-in-time snapshot of screen power state and all currently visible/focused foreground apps
+ * (including multi-window, freeform, PiP, and cold-start splash transitions).
+ */
+data class LiveForegroundSnapshot(
+    val isAwake: Boolean,
+    val foregroundTargets: Set<AppTarget>,
+    val rawAvailable: Boolean = true,
+)
+
+/**
  * Abstraction over privileged Android `uid=2000` (`shell`) operations.
  * Implemented by [AndroidSystemBridge] on device and faked in unit tests.
  */
@@ -20,7 +30,19 @@ interface SystemBridge {
     fun readMemoryOverview(): MemoryOverview
     fun getForegroundPackage(): String?
     fun getForegroundTarget(): AppTarget? = getForegroundPackage()?.let { AppTarget(it, 0) }
+    fun getForegroundTargets(): Set<AppTarget> = getForegroundTarget()?.let { setOf(it) } ?: emptySet()
     fun isScreenAwake(): Boolean
+
+    /**
+     * Lightweight real-time check combining wakefulness and all live foreground/focused targets.
+     * Used immediately before destructive actions (`force-stop`) to eliminate TOCTOU races.
+     */
+    fun readLiveForegroundSnapshot(): LiveForegroundSnapshot =
+        LiveForegroundSnapshot(
+            isAwake = isScreenAwake(),
+            foregroundTargets = getForegroundTargets(),
+            rawAvailable = true,
+        )
 
     /**
      * Returns packages genuinely playing audible media right now.
@@ -61,8 +83,12 @@ interface SystemBridge {
 
     /**
      * O(1) multi-user batch snapshot across both primary (`user 0`) and clone (`user 999`, etc.) targets.
+     * Set [includeRestrictions] to `false` for fast policy ticks that only need running state & PSS.
      */
-    fun sampleTargetsBatch(targets: List<AppTarget>): Map<AppTarget, AppRuntimeSample> {
+    fun sampleTargetsBatch(
+        targets: List<AppTarget>,
+        includeRestrictions: Boolean = true,
+    ): Map<AppTarget, AppRuntimeSample> {
         val out = LinkedHashMap<AppTarget, AppRuntimeSample>(targets.size)
         for ((uid, group) in targets.groupBy { it.userId }) {
             val batch = samplePackagesBatch(group.map { it.packageName }.distinct(), userId = uid)

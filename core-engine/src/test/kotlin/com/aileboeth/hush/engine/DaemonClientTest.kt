@@ -79,4 +79,42 @@ class DaemonClientTest {
         assertTrue(translated.message.orEmpty().contains("守护进程已停止"))
         assertTrue(translated.message.orEmpty().contains("40205"))
     }
+
+    @Test
+    fun dropsSessionWhenDaemonDiesMidSampleApps() = runBlocking {
+        val server = ServerSocket(0, 8, InetAddress.getByName("127.0.0.1"))
+        val port = server.localPort
+        val token = "fedcba9876543210fedcba9876543210"
+
+        val serverThread = Thread {
+            try {
+                server.accept().use { sock ->
+                    val r = BufferedReader(InputStreamReader(sock.getInputStream(), StandardCharsets.UTF_8))
+                    val w = BufferedWriter(OutputStreamWriter(sock.getOutputStream(), StandardCharsets.UTF_8))
+                    r.readLine() // handshake
+                    w.write(MiniJson.stringify(mapOf("ok" to true, "protocol" to 1)))
+                    w.newLine(); w.flush()
+                    r.readLine() // get_status succeeds
+                    w.write(MiniJson.stringify(mapOf("ok" to true, "data" to mapOf("pid" to 100))))
+                    w.newLine(); w.flush()
+                    r.readLine() // sample_apps -> daemon dies and closes listener!
+                    runCatching { server.close() }
+                }
+            } catch (_: Throwable) {
+            }
+        }
+        serverThread.isDaemon = true
+        serverThread.start()
+
+        try {
+            val client = DaemonClient()
+            assertTrue(client.connect(port, token).isSuccess)
+            assertTrue(client.call(HushProtocol.METHOD_STATUS).isSuccess)
+            val sampleRes = client.call(HushProtocol.METHOD_SAMPLE_APPS)
+            assertTrue("Expected sample_apps to fail after daemon death", sampleRes.isFailure)
+            assertTrue("Expected currentSession to be cleared on disconnect", client.currentSession == null)
+        } finally {
+            runCatching { server.close() }
+        }
+    }
 }

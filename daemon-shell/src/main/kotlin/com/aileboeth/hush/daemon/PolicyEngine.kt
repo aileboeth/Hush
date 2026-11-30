@@ -35,12 +35,17 @@ class PolicyEngine(
     @Volatile
     private var config: AppConfigSnapshot = initialConfig
 
+    @Volatile
     private var currentForeground: AppTarget? = null
+    @Volatile
+    private var currentForegroundTargets: Set<AppTarget> = emptySet()
     private var lastObservedUserId: Int = 0
     private val secondaryUserLeftMs = ConcurrentHashMap<Int, Long>()
     private val lastForegroundMs = ConcurrentHashMap<AppTarget, Long>()
     private val lastSoftTrimMs = ConcurrentHashMap<AppTarget, Long>()
+    @Volatile
     private var screenOffSinceMs: Long? = null
+    @Volatile
     private var screenOffCleanupExecuted: Boolean = false
 
     val isScreenOffSleeping: Boolean
@@ -92,7 +97,8 @@ class PolicyEngine(
     fun tick() {
         val snap = config
         val now = bridge.nowMs()
-        val awake = bridge.isScreenAwake()
+        val initialLive = bridge.readLiveForegroundSnapshot()
+        val awake = initialLive.isAwake
 
         if (!awake) {
             if (screenOffSinceMs == null) {
@@ -109,7 +115,6 @@ class PolicyEngine(
         }
 
         val currentUser = bridge.getCurrentUserId()
-        val fg = bridge.getForegroundTarget()
 
         if (currentUser != lastObservedUserId) {
             if (lastObservedUserId > 0) {
@@ -121,13 +126,8 @@ class PolicyEngine(
             lastObservedUserId = currentUser
         }
 
-        if (fg != null) {
-            val prevFg = currentForeground
-            if (prevFg != null && prevFg != fg) {
-                lastForegroundMs[prevFg] = now
-            }
-            currentForeground = fg
-            lastForegroundMs[fg] = now
+        if (awake && initialLive.foregroundTargets.isNotEmpty()) {
+            recordObservedForeground(initialLive.foregroundTargets, now)
         }
 
         if (!snap.policy.enabled) return
@@ -158,13 +158,33 @@ class PolicyEngine(
             emptySet()
         }
 
-        // Single multi-user O(1) batch snapshot across primary + clone targets
-        val batchSamples = bridge.sampleTargetsBatch(managedEntries.keys.toList())
+        // Single multi-user O(1) lightweight batch snapshot (skips 5 UI-only restriction queries)
+        val batchSamples = bridge.sampleTargetsBatch(
+            targets = managedEntries.keys.toList(),
+            includeRestrictions = false,
+        )
 
-        // 1. Screen-off batch cleanup (runs once after screenOffDelayMinutes, then enters deep sleep)
+        // 1. Screen-off batch cleanup (runs once after screenOffDelayMinutes, then enters deep sleep).
+        //    Re-verifies live wakefulness right after sampling so waking the phone mid-tick never kills foreground apps.
         if (screenOffReady && !screenOffCleanupExecuted) {
-            screenOffCleanupExecuted = true
-            if (snap.policy.screenOffCleanupEnabled) {
+            val preCheck = bridge.readLiveForegroundSnapshot()
+            if (!preCheck.rawAvailable) {
+                HushLog.w("Policy", "Deferred SCREEN_OFF cleanup: live power/foreground state unavailable")
+                return
+            }
+            if (preCheck.isAwake) {
+                screenOffSinceMs = null
+                screenOffCleanupExecuted = false
+                if (preCheck.foregroundTargets.isNotEmpty()) {
+                    recordObservedForeground(preCheck.foregroundTargets, bridge.nowMs())
+                }
+                HushLog.i(
+                    "Policy",
+                    "Aborted SCREEN_OFF cleanup: screen woke up during sampling (liveFg=${formatTargets(preCheck.foregroundTargets)})",
+                )
+                return
+            }
+            val completedNormally = if (snap.policy.screenOffCleanupEnabled) {
                 runBatchCleanup(
                     targets = managedEntries,
                     samples = batchSamples,
@@ -174,6 +194,14 @@ class PolicyEngine(
                     now = now,
                     ignoreForeground = true,
                 )
+            } else {
+                true
+            }
+            if (completedNormally) {
+                screenOffCleanupExecuted = true
+            } else {
+                screenOffSinceMs = null
+                screenOffCleanupExecuted = false
             }
             return
         }
@@ -182,7 +210,7 @@ class PolicyEngine(
         val timeoutMs = snap.policy.backgroundTimeoutMinutes * 60_000L
         val evictedThisTick = HashSet<AppTarget>()
         for ((target, group) in managedEntries) {
-            if (target == currentForeground) continue
+            if (isCurrentlyForeground(target)) continue
             if (SafetyGuardrails.isSystemProtected(target.packageName)) continue
 
             val sample = batchSamples[target]
@@ -209,8 +237,16 @@ class PolicyEngine(
 
             when (group) {
                 AppGroup.FORCE_STOP -> {
-                    executeForceStop(target, sample.totalPssKb, CleanupTrigger.BACKGROUND_TIMEOUT, now)
-                    evictedThisTick.add(target)
+                    val outcome = executeForceStop(
+                        target = target,
+                        beforePssKb = sample.totalPssKb,
+                        trigger = CleanupTrigger.BACKGROUND_TIMEOUT,
+                        now = now,
+                        ignoreForegroundWhenAsleep = false,
+                    )
+                    if (outcome == ForceStopOutcome.STOPPED) {
+                        evictedThisTick.add(target)
+                    }
                 }
                 AppGroup.SOFT_TRIM -> executeSoftTrim(target, sample.totalPssKb, CleanupTrigger.BACKGROUND_TIMEOUT, now)
                 else -> Unit
@@ -231,6 +267,8 @@ class PolicyEngine(
         val before = bridge.samplePackage(packageName, userId = userId)
         val ok = bridge.forceStop(packageName, userId = userId)
         if (!ok) return Result.failure(IllegalStateException("强杀 $packageName 失败"))
+        lastForegroundMs.remove(target)
+        lastSoftTrimMs.remove(target)
         val freed = before.totalPssKb.coerceAtLeast(0L)
         recordTargetEvent(
             target = target,
@@ -244,7 +282,7 @@ class PolicyEngine(
     fun manualForceStopBatch(targets: List<AppTarget>): Result<BatchActionResult> {
         val unique = targets.distinct()
         if (unique.isEmpty()) return Result.success(BatchActionResult())
-        val batchSamples = bridge.sampleTargetsBatch(unique)
+        val batchSamples = bridge.sampleTargetsBatch(unique, includeRestrictions = false)
         var affected = 0
         var skipped = 0
         var freedTotal = 0L
@@ -257,6 +295,8 @@ class PolicyEngine(
             val sample = batchSamples[target]
             if (sample == null || !sample.running) continue
             if (bridge.forceStop(target.packageName, userId = target.userId)) {
+                lastForegroundMs.remove(target)
+                lastSoftTrimMs.remove(target)
                 val freed = sample.totalPssKb.coerceAtLeast(0L)
                 affected++
                 freedTotal += freed
@@ -298,7 +338,7 @@ class PolicyEngine(
     fun manualSoftTrimBatch(targets: List<AppTarget>): Result<BatchActionResult> {
         val unique = targets.distinct()
         if (unique.isEmpty()) return Result.success(BatchActionResult())
-        val batchSamples = bridge.sampleTargetsBatch(unique)
+        val batchSamples = bridge.sampleTargetsBatch(unique, includeRestrictions = false)
         var affected = 0
         var skipped = 0
         var freedTotal = 0L
@@ -346,7 +386,11 @@ class PolicyEngine(
         val snap = config
         val policy = snap.policy
         val now = bridge.nowMs()
-        val liveFg = bridge.getForegroundTarget()
+        val initialLive = bridge.readLiveForegroundSnapshot()
+        val initialFgs = initialLive.foregroundTargets
+        if (initialLive.isAwake && initialFgs.isNotEmpty()) {
+            recordObservedForeground(initialFgs, now)
+        }
         val memBeforeApps = if (policy.quickCleanIncludeUnset) bridge.readMemoryOverview() else null
 
         val clonePackages = if (policy.softTrimIncludeDualSpace || policy.quickCleanIncludeUnset) {
@@ -407,10 +451,13 @@ class PolicyEngine(
             } else {
                 emptySet()
             }
-            val batchSamples = bridge.sampleTargetsBatch(candidates.keys.toList())
+            val batchSamples = bridge.sampleTargetsBatch(
+                targets = candidates.keys.toList(),
+                includeRestrictions = false,
+            )
 
             for ((target, group) in candidates) {
-                if (target == liveFg) continue
+                if (target in initialFgs) continue
                 if (target.packageName == SafetyGuardrails.SELF_PACKAGE || SafetyGuardrails.isSystemProtected(target.packageName)) {
                     continue
                 }
@@ -435,12 +482,21 @@ class PolicyEngine(
                 when (group) {
                     AppGroup.FORCE_STOP -> {
                         if (effectiveGroups[target] == AppGroup.SOFT_TRIM) continue
+                        val guard = checkLiveForceStopGuard(
+                            target = target,
+                            trigger = CleanupTrigger.MANUAL,
+                            ignoreForegroundWhenAsleep = false,
+                        )
+                        if (guard !is LiveGuardDecision.Allow) {
+                            continue
+                        }
                         if (bridge.forceStop(target.packageName, userId = target.userId)) {
                             val freed = sample.totalPssKb.coerceAtLeast(0L)
                             forceStoppedCount++
                             summedAppFreedKb += freed
                             cleanedEntries.add(target.key to freed)
                             lastForegroundMs.remove(target)
+                            lastSoftTrimMs.remove(target)
                             recordTargetEvent(
                                 target = target,
                                 action = CleanupAction.FORCE_STOP,
@@ -723,9 +779,9 @@ class PolicyEngine(
         policy: PolicyConfig,
         now: Long,
         ignoreForeground: Boolean,
-    ) {
+    ): Boolean {
         for ((target, group) in targets) {
-            if (!ignoreForeground && target == currentForeground) continue
+            if (!ignoreForeground && isCurrentlyForeground(target)) continue
             if (SafetyGuardrails.isSystemProtected(target.packageName)) continue
             if (policy.exemptActiveAudio && target in activeAudio) {
                 recordTargetEvent(target, groupToAction(group), trigger, 0L, skippedReason = "正在播放音频", timestampMs = now)
@@ -735,11 +791,38 @@ class PolicyEngine(
             if (!sample.running) continue
 
             when (group) {
-                AppGroup.FORCE_STOP -> executeForceStop(target, sample.totalPssKb, trigger, now)
-                AppGroup.SOFT_TRIM -> executeSoftTrim(target, sample.totalPssKb, trigger, now)
+                AppGroup.FORCE_STOP -> {
+                    val outcome = executeForceStop(
+                        target = target,
+                        beforePssKb = sample.totalPssKb,
+                        trigger = trigger,
+                        now = now,
+                        ignoreForegroundWhenAsleep = ignoreForeground,
+                    )
+                    if (outcome == ForceStopOutcome.ABORT_BATCH_WOKEN) {
+                        return false
+                    }
+                }
+                AppGroup.SOFT_TRIM -> {
+                    if (trigger == CleanupTrigger.SCREEN_OFF && ignoreForeground) {
+                        val live = bridge.readLiveForegroundSnapshot()
+                        if (!live.rawAvailable || live.isAwake) {
+                            if (live.isAwake && live.foregroundTargets.isNotEmpty()) {
+                                recordObservedForeground(live.foregroundTargets, bridge.nowMs())
+                            }
+                            HushLog.i(
+                                "Policy",
+                                "Aborted SCREEN_OFF batch before soft-trim ${target.key}: awake=${live.isAwake} liveFg=${formatTargets(live.foregroundTargets)}",
+                            )
+                            return false
+                        }
+                    }
+                    executeSoftTrim(target, sample.totalPssKb, trigger, now)
+                }
                 else -> Unit
             }
         }
+        return true
     }
 
     private fun evaluateMemoryPressure(
@@ -758,7 +841,7 @@ class PolicyEngine(
         var managedPssTotalKb = 0L
         for ((target, group) in targets) {
             if (group != AppGroup.FORCE_STOP) continue
-            if (target in alreadyEvicted || target == currentForeground) continue
+            if (target in alreadyEvicted || isCurrentlyForeground(target)) continue
             if (SafetyGuardrails.isSystemProtected(target.packageName)) continue
             if (policy.exemptActiveAudio && target in activeAudio) continue
             val sample = samples[target] ?: continue
@@ -777,7 +860,14 @@ class PolicyEngine(
         runningForceStop.sortBy { (target, _) -> lastForegroundMs[target] ?: 0L }
         var remainingKb = managedPssTotalKb
         for ((target, sample) in runningForceStop) {
-            executeForceStop(target, sample.totalPssKb, CleanupTrigger.MEMORY_PRESSURE, now)
+            val outcome = executeForceStop(
+                target = target,
+                beforePssKb = sample.totalPssKb,
+                trigger = CleanupTrigger.MEMORY_PRESSURE,
+                now = now,
+                ignoreForegroundWhenAsleep = false,
+            )
+            if (outcome != ForceStopOutcome.STOPPED) continue
             remainingKb = (remainingKb - sample.totalPssKb).coerceAtLeast(0L)
             if (lowAvailableRam) {
                 val updatedMem = bridge.readMemoryOverview()
@@ -790,7 +880,7 @@ class PolicyEngine(
             val cooldownMs = policy.backgroundTimeoutMinutes * 60_000L
             for ((target, group) in targets) {
                 if (group != AppGroup.SOFT_TRIM) continue
-                if (target == currentForeground) continue
+                if (isCurrentlyForeground(target)) continue
                 if (policy.exemptActiveAudio && target in activeAudio) continue
                 val lastFg = lastForegroundMs[target] ?: now
                 if (now - lastFg < MIN_PRESSURE_GRACE_MS) continue
@@ -804,8 +894,122 @@ class PolicyEngine(
         }
     }
 
-    private fun executeForceStop(target: AppTarget, beforePssKb: Long, trigger: CleanupTrigger, now: Long) {
+    private enum class ForceStopOutcome {
+        STOPPED,
+        SKIPPED,
+        ABORT_BATCH_WOKEN,
+    }
+
+    private sealed interface LiveGuardDecision {
+        data class Allow(val liveAwake: Boolean, val liveFg: Set<AppTarget>) : LiveGuardDecision
+        data class AbortTarget(val reason: String, val liveAwake: Boolean, val liveFg: Set<AppTarget>) : LiveGuardDecision
+        data class AbortScreenOffBatch(val reason: String, val liveFg: Set<AppTarget>) : LiveGuardDecision
+    }
+
+    private fun recordObservedForeground(liveFgs: Set<AppTarget>, now: Long) {
+        if (liveFgs.isEmpty()) return
+        val prevSet = currentForegroundTargets
+        for (prev in prevSet) {
+            if (prev !in liveFgs) {
+                lastForegroundMs[prev] = now
+            }
+        }
+        val prevSingle = currentForeground
+        if (prevSingle != null && prevSingle !in liveFgs) {
+            lastForegroundMs[prevSingle] = now
+        }
+        for (fg in liveFgs) {
+            lastForegroundMs[fg] = now
+        }
+        currentForegroundTargets = liveFgs
+        currentForeground = liveFgs.first()
+    }
+
+    private fun isCurrentlyForeground(target: AppTarget): Boolean =
+        target == currentForeground || target in currentForegroundTargets
+
+    private fun checkLiveForceStopGuard(
+        target: AppTarget,
+        trigger: CleanupTrigger,
+        ignoreForegroundWhenAsleep: Boolean,
+    ): LiveGuardDecision {
+        val live = bridge.readLiveForegroundSnapshot()
+        val liveNow = bridge.nowMs()
+        if (live.isAwake && live.foregroundTargets.isNotEmpty()) {
+            recordObservedForeground(live.foregroundTargets, liveNow)
+        }
+
+        if (trigger == CleanupTrigger.SCREEN_OFF && ignoreForegroundWhenAsleep) {
+            if (!live.rawAvailable) {
+                HushLog.w(
+                    "Policy",
+                    "Aborted SCREEN_OFF force-stop (live guard) ${target.key}: live power/foreground state unavailable",
+                )
+                return LiveGuardDecision.AbortScreenOffBatch("实时亮屏状态不可用", live.foregroundTargets)
+            }
+            if (live.isAwake) {
+                HushLog.i(
+                    "Policy",
+                    "Aborted SCREEN_OFF batch (live guard) before ${target.key}: screen woke up liveFg=${formatTargets(live.foregroundTargets)}",
+                )
+                return LiveGuardDecision.AbortScreenOffBatch("息屏清理中途检测到亮屏", live.foregroundTargets)
+            }
+            return LiveGuardDecision.Allow(liveAwake = false, liveFg = live.foregroundTargets)
+        }
+
+        if (!live.rawAvailable) {
+            HushLog.w(
+                "Policy",
+                "Aborted force-stop (live guard) ${target.key} trigger=$trigger reason=live-snapshot-unavailable",
+            )
+            return LiveGuardDecision.AbortTarget("实时前台采样不可用", live.isAwake, live.foregroundTargets)
+        }
+
+        if (target in live.foregroundTargets) {
+            lastForegroundMs[target] = liveNow
+            HushLog.i(
+                "Policy",
+                "Aborted force-stop (live guard) ${target.key} trigger=$trigger reason=live-foreground liveAwake=${live.isAwake} liveFg=${formatTargets(live.foregroundTargets)}",
+            )
+            return LiveGuardDecision.AbortTarget("目标正在前台/焦点窗口", live.isAwake, live.foregroundTargets)
+        }
+
+        if (trigger != CleanupTrigger.MANUAL && live.isAwake && live.foregroundTargets.isEmpty()) {
+            // Fail-safe during app-launch/app-switch transitions where no activity/window has settled yet.
+            HushLog.i(
+                "Policy",
+                "Aborted force-stop (live guard) ${target.key} trigger=$trigger reason=empty-foreground-while-awake",
+            )
+            return LiveGuardDecision.AbortTarget("亮屏切换过渡期前台未知", true, emptySet())
+        }
+
+        return LiveGuardDecision.Allow(liveAwake = live.isAwake, liveFg = live.foregroundTargets)
+    }
+
+    private fun executeForceStop(
+        target: AppTarget,
+        beforePssKb: Long,
+        trigger: CleanupTrigger,
+        now: Long,
+        ignoreForegroundWhenAsleep: Boolean = false,
+    ): ForceStopOutcome {
+        val guard = checkLiveForceStopGuard(target, trigger, ignoreForegroundWhenAsleep)
+        when (guard) {
+            is LiveGuardDecision.AbortScreenOffBatch -> return ForceStopOutcome.ABORT_BATCH_WOKEN
+            is LiveGuardDecision.AbortTarget -> return ForceStopOutcome.SKIPPED
+            is LiveGuardDecision.Allow -> Unit
+        }
+        val bgAgeSec = lastForegroundMs[target]?.let { ((now - it) / 1000L).coerceAtLeast(0L) } ?: -1L
         if (bridge.forceStop(target.packageName, userId = target.userId)) {
+            // Clear stale foreground timestamp immediately so a future cold launch can NEVER
+            // inherit an hours-old timestamp and get insta-killed before the timeout window!
+            lastForegroundMs.remove(target)
+            lastSoftTrimMs.remove(target)
+            HushLog.i(
+                "Policy",
+                "Force-stopped ${target.key} trigger=$trigger pssKb=${beforePssKb.coerceAtLeast(0L)} " +
+                    "bgAgeSec=$bgAgeSec liveAwake=${guard.liveAwake} liveFg=${formatTargets(guard.liveFg)}",
+            )
             recordTargetEvent(
                 target = target,
                 action = CleanupAction.FORCE_STOP,
@@ -813,10 +1017,25 @@ class PolicyEngine(
                 freedKb = beforePssKb.coerceAtLeast(0L),
                 timestampMs = now,
             )
+            return ForceStopOutcome.STOPPED
         }
+        return ForceStopOutcome.SKIPPED
     }
 
     private fun executeSoftTrim(target: AppTarget, beforePssKb: Long, trigger: CleanupTrigger, now: Long) {
+        if (trigger != CleanupTrigger.SCREEN_OFF) {
+            val live = bridge.readLiveForegroundSnapshot()
+            if (live.isAwake && live.foregroundTargets.isNotEmpty()) {
+                recordObservedForeground(live.foregroundTargets, bridge.nowMs())
+            }
+            if (target in live.foregroundTargets) {
+                HushLog.i(
+                    "Policy",
+                    "Aborted soft-trim (live guard) ${target.key} trigger=$trigger liveFg=${formatTargets(live.foregroundTargets)}",
+                )
+                return
+            }
+        }
         if (bridge.softTrim(target.packageName, userId = target.userId)) {
             lastSoftTrimMs[target] = now
             val after = bridge.samplePackage(target.packageName, userId = target.userId)
@@ -830,6 +1049,9 @@ class PolicyEngine(
             )
         }
     }
+
+    private fun formatTargets(targets: Set<AppTarget>): String =
+        if (targets.isEmpty()) "[]" else targets.joinToString(prefix = "[", postfix = "]") { it.key }
 
     private fun groupToAction(group: AppGroup): CleanupAction =
         if (group == AppGroup.SOFT_TRIM) CleanupAction.SOFT_TRIM else CleanupAction.FORCE_STOP

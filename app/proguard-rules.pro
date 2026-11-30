@@ -5,6 +5,7 @@
 -keep class com.aileboeth.hush.daemon.** { *; }
 -keep class com.aileboeth.hush.contract.** { *; }
 -keep class com.aileboeth.hush.bootstrap.PairingNotificationReceiver { *; }
+-keep class com.aileboeth.hush.HushUsbAttachReceiver { *; }
 
 # Keep BouncyCastle provider & X.509 signing internals used in wireless ADB TLS pairing
 -dontwarn org.bouncycastle.**

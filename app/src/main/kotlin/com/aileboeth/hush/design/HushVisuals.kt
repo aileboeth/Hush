@@ -265,7 +265,9 @@ fun isWifiConnected(context: Context): Boolean {
             return true
         }
     }
-    return false
+    val wm = context.applicationContext.getSystemService(Context.WIFI_SERVICE) as? android.net.wifi.WifiManager
+    val info = runCatching { wm?.connectionInfo }.getOrNull()
+    return info != null && info.networkId != -1 && info.ipAddress != 0
 }
 
 // --- Apple Minimalist Surfaces & Controls ---

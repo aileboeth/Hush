@@ -83,8 +83,24 @@ class RealGuardController(
             return conn
         }
         store.saveSession(DaemonSession(port, token))
-        syncConfigToDaemon()
+        val syncRes = syncConfigToDaemon()
+        if (syncRes.isFailure && client.currentSession == null) {
+            _daemonStatus.value = DaemonStatus.Disconnected
+            _secondaryUsers.value = emptyList()
+            return syncRes
+        }
         return refreshSnapshot()
+    }
+
+    /** Lightweight loopback `ping` probe used by bootstrapper liveness verification & concurrent dedup. */
+    suspend fun pingDaemon(): Boolean {
+        if (client.currentSession == null) return false
+        val ok = client.call(HushProtocol.METHOD_PING).isSuccess
+        if (!ok && client.currentSession == null) {
+            _daemonStatus.value = DaemonStatus.Disconnected
+            _secondaryUsers.value = emptyList()
+        }
+        return ok
     }
 
     override suspend fun reconnect(): Result<Unit> {
@@ -105,11 +121,7 @@ class RealGuardController(
         }
         val statusRes = client.call(HushProtocol.METHOD_STATUS)
         if (statusRes.isFailure) {
-            _daemonStatus.value = DaemonStatus.Disconnected
-            _secondaryUsers.value = emptyList()
-            val allOffline = combineWithClones(user0Installed, cloneTargetsCache)
-            _managedApps.value = mergeAppsWithSamples(allOffline, emptyMap())
-            return Result.failure(statusRes.exceptionOrNull()!!)
+            return handleSnapshotDisconnect(user0Installed, statusRes.exceptionOrNull()!!)
         }
 
         val statusData = statusRes.getOrThrow().obj("data").orEmpty()
@@ -123,12 +135,20 @@ class RealGuardController(
             todayFreedKb = statusData.longVal("todayFreedKb"),
         )
 
-        client.call(HushProtocol.METHOD_MEMORY).onSuccess { resp ->
+        val memRes = client.call(HushProtocol.METHOD_MEMORY)
+        if (memRes.isFailure && client.currentSession == null) {
+            return handleSnapshotDisconnect(user0Installed, memRes.exceptionOrNull()!!)
+        }
+        memRes.onSuccess { resp ->
             resp.obj("data")?.let { _memoryOverview.value = HushProtocol.decodeMemory(it) }
         }
 
         // Discover dual-space / clone packages (e.g., Xspace / MultiApp user 999) from daemon
-        client.call(HushProtocol.METHOD_GET_CLONE_PACKAGES).onSuccess { resp ->
+        val cloneRes = client.call(HushProtocol.METHOD_GET_CLONE_PACKAGES)
+        if (cloneRes.isFailure && client.currentSession == null) {
+            return handleSnapshotDisconnect(user0Installed, cloneRes.exceptionOrNull()!!)
+        }
+        cloneRes.onSuccess { resp ->
             val clones = resp.obj("data")?.listOfObj("packages").orEmpty()
                 .map(HushProtocol::decodeAppTarget)
                 .filter { it.packageName.isNotBlank() && it.userId > 0 }
@@ -139,13 +159,17 @@ class RealGuardController(
         val combinedEntries = combineWithClones(user0Installed, cloneTargetsCache)
         val allTargets = combinedEntries.map { AppTarget(it.packageName, it.userId) }
         val sampleMap = HashMap<AppTarget, AppRuntimeSample>()
-        client.call(
+        val sampleRes = client.call(
             HushProtocol.METHOD_SAMPLE_APPS,
             mapOf(
                 "targets" to allTargets.map(HushProtocol::encodeAppTarget),
                 "packages" to user0Installed.map { it.packageName },
             ),
-        ).onSuccess { resp ->
+        )
+        if (sampleRes.isFailure && client.currentSession == null) {
+            return handleSnapshotDisconnect(user0Installed, sampleRes.exceptionOrNull()!!)
+        }
+        sampleRes.onSuccess { resp ->
             val list = resp.obj("data")?.listOfObj("samples").orEmpty()
             for (item in list) {
                 val sample = HushProtocol.decodeAppSample(item)
@@ -154,7 +178,11 @@ class RealGuardController(
         }
         _managedApps.value = mergeAppsWithSamples(combinedEntries, sampleMap)
 
-        client.call(HushProtocol.METHOD_GET_LOGS).onSuccess { resp ->
+        val logsRes = client.call(HushProtocol.METHOD_GET_LOGS)
+        if (logsRes.isFailure && client.currentSession == null) {
+            return handleSnapshotDisconnect(user0Installed, logsRes.exceptionOrNull()!!)
+        }
+        logsRes.onSuccess { resp ->
             val incoming = resp.obj("data")?.listOfObj("logs").orEmpty().map { raw ->
                 val ev = HushProtocol.decodeCleanupEvent(raw)
                 val target = AppKey.decode(ev.packageName)
@@ -175,13 +203,28 @@ class RealGuardController(
             store.saveCleanupLogs(merged)
         }
 
-        client.call(HushProtocol.METHOD_GET_SECONDARY_USERS).onSuccess { resp ->
+        val usersRes = client.call(HushProtocol.METHOD_GET_SECONDARY_USERS)
+        if (usersRes.isFailure && client.currentSession == null) {
+            return handleSnapshotDisconnect(user0Installed, usersRes.exceptionOrNull()!!)
+        }
+        usersRes.onSuccess { resp ->
             val users = resp.obj("data")?.listOfObj("users").orEmpty()
                 .map(HushProtocol::decodeSecondaryUser)
             _secondaryUsers.value = users
         }
 
         return Result.success(Unit)
+    }
+
+    private fun handleSnapshotDisconnect(
+        user0Installed: List<InstalledAppEntry>,
+        err: Throwable,
+    ): Result<Unit> {
+        _daemonStatus.value = DaemonStatus.Disconnected
+        _secondaryUsers.value = emptyList()
+        val allOffline = combineWithClones(user0Installed, cloneTargetsCache)
+        _managedApps.value = mergeAppsWithSamples(allOffline, emptyMap())
+        return Result.failure(err)
     }
 
     override suspend fun setAppGroup(packageName: String, group: AppGroup, userId: Int): Result<Unit> {
@@ -495,9 +538,9 @@ class RealGuardController(
         return res.map { }
     }
 
-    private suspend fun syncConfigToDaemon() {
-        if (client.currentSession == null) return
-        client.call(HushProtocol.METHOD_SYNC_CONFIG, HushProtocol.encodeConfigSnapshot(configSnapshot))
+    private suspend fun syncConfigToDaemon(): Result<Unit> {
+        if (client.currentSession == null) return Result.success(Unit)
+        return client.call(HushProtocol.METHOD_SYNC_CONFIG, HushProtocol.encodeConfigSnapshot(configSnapshot)).map { }
     }
 
     private fun seedCloneCacheFromConfig() {

@@ -6,6 +6,7 @@ import android.content.pm.PackageManager
 import android.net.ConnectivityManager
 import android.net.NetworkCapabilities
 import android.net.wifi.WifiManager
+import android.os.Build
 import android.provider.Settings
 import com.aileboeth.hush.contract.BootstrapController
 import com.aileboeth.hush.contract.BootstrapState
@@ -39,9 +40,11 @@ class WirelessBootstrapController(
     context: Context,
     private val versionCode: Int,
     private val onDaemonReady: suspend (port: Int, token: String) -> Result<Unit>,
+    private val onVerifyDaemonAlive: suspend () -> Boolean = { true },
 ) : BootstrapController {
 
     private val appContext = context.applicationContext
+    private val prefs = appContext.getSharedPreferences(BOOTSTRAP_PREFS_NAME, Context.MODE_PRIVATE)
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val keyManager = AdbKeyManager(appContext)
     private val pairingClient = AdbPairingClient(keyManager)
@@ -200,6 +203,13 @@ class WirelessBootstrapController(
         }
 
     override suspend fun launchDaemon(host: String?, port: Int?): Result<Unit> =
+        launchDaemonInternal(host = host, port = port, allowAutoDisableWifiAdb = true)
+
+    private suspend fun launchDaemonInternal(
+        host: String?,
+        port: Int?,
+        allowAutoDisableWifiAdb: Boolean,
+    ): Result<Unit> =
         withContext(Dispatchers.IO) {
             val targetHost = host?.trim()?.takeIf { it.isNotEmpty() }
                 ?: mdns.endpoints.value.connect?.host
@@ -276,6 +286,36 @@ class WirelessBootstrapController(
                         onSuccess = {
                             HushLog.i("Bootstrap", "Daemon launched and attached on loopback port=$boundPort")
                             stopDiscovery()
+                            if (allowAutoDisableWifiAdb) {
+                                when (maybeAutoDisableWirelessDebug(boundPort)) {
+                                    AutoDisableOutcome.DISABLED_AND_ALIVE,
+                                    AutoDisableOutcome.SKIPPED_ALREADY_OFF,
+                                    -> {
+                                        _state.value = BootstrapState.Ready(
+                                            port = boundPort,
+                                            suggestDisableWirelessDebug = false,
+                                        )
+                                        return@fold Result.success(Unit)
+                                    }
+
+                                    AutoDisableOutcome.DIED_TRIPPED_BREAKER -> {
+                                        // Circuit-breaker is now persisted; recover immediately with wireless ADB kept on.
+                                        val recovered = recoverAfterAutoDisableKill()
+                                        if (recovered.isSuccess) {
+                                            return@fold Result.success(Unit)
+                                        }
+                                        val err = recovered.exceptionOrNull()
+                                            ?: IllegalStateException("自动关闭无线调试后守护退出，已停用该优化，请重试启动")
+                                        _state.value = BootstrapState.Error(err.message ?: "请重试启动守护进程")
+                                        return@fold Result.failure(err)
+                                    }
+
+                                    AutoDisableOutcome.SKIPPED_NO_PERMISSION,
+                                    AutoDisableOutcome.SKIPPED_USB_DEBUG_OFF,
+                                    AutoDisableOutcome.SKIPPED_BREAKER_TRIPPED,
+                                    -> Unit
+                                }
+                            }
                             _state.value = BootstrapState.Ready(
                                 port = boundPort,
                                 suggestDisableWirelessDebug = true,
@@ -297,6 +337,96 @@ class WirelessBootstrapController(
             )
         }
 
+    private enum class AutoDisableOutcome {
+        DISABLED_AND_ALIVE,
+        SKIPPED_NO_PERMISSION,
+        SKIPPED_USB_DEBUG_OFF,
+        SKIPPED_ALREADY_OFF,
+        SKIPPED_BREAKER_TRIPPED,
+        DIED_TRIPPED_BREAKER,
+    }
+
+    private fun isAutoDisableBreakerTripped(): Boolean =
+        prefs.getString(KEY_AUTO_DISABLE_TRIPPED_FINGERPRINT, null) == Build.FINGERPRINT
+
+    private fun tripAutoDisableBreaker() {
+        prefs.edit().putString(KEY_AUTO_DISABLE_TRIPPED_FINGERPRINT, Build.FINGERPRINT).apply()
+    }
+
+    /**
+     * On OriginOS 6 / Android 16, leaving `adb_wifi_enabled=1` causes the OS to tear down `adbd`
+     * (and every process in its cgroup, including `hush_daemon`) the moment Wi-Fi disconnects.
+     * Turning `adb_wifi_enabled` back to `0` immediately after attaching—ONLY when USB debugging
+     * (`adb_enabled=1`) is enabled so `adbd` stays up—lets the daemon survive Wi-Fi disconnects
+     * seamlessly. Includes a short liveness verification and persistent per-ROM circuit-breaker.
+     */
+    private suspend fun maybeAutoDisableWirelessDebug(boundPort: Int): AutoDisableOutcome {
+        if (isAutoDisableBreakerTripped()) {
+            HushLog.i("Bootstrap", "Skipped auto-disabling adb_wifi_enabled: circuit-breaker tripped for this ROM")
+            return AutoDisableOutcome.SKIPPED_BREAKER_TRIPPED
+        }
+        val hasPerm = appContext.checkSelfPermission(Manifest.permission.WRITE_SECURE_SETTINGS) ==
+            PackageManager.PERMISSION_GRANTED
+        if (!hasPerm) {
+            return AutoDisableOutcome.SKIPPED_NO_PERMISSION
+        }
+        val cr = appContext.contentResolver
+        val wifiAdbOn = runCatching { Settings.Global.getInt(cr, "adb_wifi_enabled", 0) == 1 }.getOrDefault(false)
+        if (!wifiAdbOn) {
+            return AutoDisableOutcome.SKIPPED_ALREADY_OFF
+        }
+        val usbAdbOn = runCatching {
+            Settings.Global.getInt(cr, Settings.Global.ADB_ENABLED, 0) == 1
+        }.getOrDefault(false)
+        if (!usbAdbOn) {
+            HushLog.i("Bootstrap", "Skipped auto-disabling adb_wifi_enabled: USB debugging (adb_enabled) is off")
+            return AutoDisableOutcome.SKIPPED_USB_DEBUG_OFF
+        }
+
+        val disabled = runCatching {
+            Settings.Global.putInt(cr, "adb_wifi_enabled", 0)
+        }.getOrDefault(false)
+        if (!disabled) {
+            HushLog.w("Bootstrap", "Failed to write adb_wifi_enabled=0 via WRITE_SECURE_SETTINGS")
+            return AutoDisableOutcome.SKIPPED_NO_PERMISSION
+        }
+
+        delay(AUTO_DISABLE_VERIFY_DELAY_MS)
+        val stillAlive = runCatching { onVerifyDaemonAlive() }.getOrDefault(false)
+        if (stillAlive) {
+            HushLog.i(
+                "Bootstrap",
+                "Auto-disabled adb_wifi_enabled=0 after attach (adb_enabled=1); daemon verified alive on port=$boundPort",
+            )
+            return AutoDisableOutcome.DISABLED_AND_ALIVE
+        }
+
+        tripAutoDisableBreaker()
+        HushLog.w(
+            "Bootstrap",
+            "Daemon died after auto-disabling adb_wifi_enabled=0; tripped circuit-breaker and re-launching",
+        )
+        return AutoDisableOutcome.DIED_TRIPPED_BREAKER
+    }
+
+    private suspend fun recoverAfterAutoDisableKill(): Result<Unit> {
+        if (!isWifiConnectedInternal()) {
+            return Result.failure(IllegalStateException("自动关闭无线调试触发了系统重启，已停用该优化，请连 Wi-Fi 重试"))
+        }
+        runCatching { Settings.Global.putInt(appContext.contentResolver, "adb_wifi_enabled", 1) }
+        mdns.start()
+        val ep = withTimeoutOrNull(5_000L) {
+            mdns.endpoints.map { it.connect }.filterNotNull().first()
+        }
+        if (ep == null) {
+            mdns.stop()
+            return Result.failure(IllegalStateException("已停用自动关闭无线调试优化，但重新发现无线调试端口超时"))
+        }
+        val res = launchDaemonInternal(host = ep.host, port = ep.port, allowAutoDisableWifiAdb = false)
+        if (res.isFailure) mdns.stop()
+        return res
+    }
+
     override suspend fun attachManualDaemon(port: Int, token: String): Result<Unit> {
         val resolvedPort = if (port > 0) port else manualPort
         val resolvedToken = token.ifBlank { manualToken }
@@ -312,12 +442,16 @@ class WirelessBootstrapController(
 
     override suspend fun autoRecoverOnWifi(timeoutMs: Long): Result<Unit> = withContext(Dispatchers.IO) {
         autoRecoverMutex.withLock {
+            if (runCatching { onVerifyDaemonAlive() }.getOrDefault(false)) {
+                HushLog.i("Bootstrap", "Auto-recover skipped: daemon already online")
+                return@withLock Result.success(Unit)
+            }
             if (!_hasPairedBefore.value) {
                 return@withLock Result.failure(IllegalStateException("尚未完成无线调试配对"))
             }
             if (!isWifiConnectedInternal()) {
                 HushLog.i("Bootstrap", "Auto-recover skipped: Wi-Fi not connected")
-                return@withLock Result.failure(IllegalStateException("当前未连接 Wi-Fi，无法自动拉起无线调试"))
+                return@withLock Result.failure(WifiUnavailableException())
             }
 
             val hasPerm = appContext.checkSelfPermission(Manifest.permission.WRITE_SECURE_SETTINGS) ==
@@ -395,6 +529,11 @@ class WirelessBootstrapController(
     }
 
     companion object {
+        private const val BOOTSTRAP_PREFS_NAME = "hush_bootstrap_prefs"
+        private const val KEY_AUTO_DISABLE_TRIPPED_FINGERPRINT = "auto_disable_wifi_adb_tripped_fp"
+        private const val AUTO_DISABLE_VERIFY_DELAY_MS = 1_200L
+        const val NO_WIFI_ERROR_MESSAGE = "当前未连接 Wi-Fi，无法自动拉起无线调试"
+
         private fun generateRandomHexToken(): String {
             val bytes = ByteArray(32)
             SecureRandom().nextBytes(bytes)
@@ -411,3 +550,5 @@ class WirelessBootstrapController(
         }
     }
 }
+
+class WifiUnavailableException : IllegalStateException(WirelessBootstrapController.NO_WIFI_ERROR_MESSAGE)

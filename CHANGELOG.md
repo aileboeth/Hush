@@ -1,5 +1,23 @@
 # 更新日志
 
+## 0.2.8 (2026-11-30)
+
+彻底解决前台误杀、断 Wi-Fi 掉线与自动恢复细节 Bug，新增零常驻 USB 自动接管：
+
+- **彻底修复刚进应用就被误杀闪退（如抖音首帧闪退）**：
+  - 修复强杀后 `PolicyEngine` 漏清 `lastForegroundMs` 导致下次冷启动继承陈旧时间戳、不等超时即被秒杀的缺陷；
+  - 每次 `force-stop` 前执行单次管道极轻量实时前台/亮屏二次复核（合并 `dumpsys power`、`dumpsys window displays` 的 `mCurrentFocus`/`mFocusedApp`/`Splash Screen` 与全量 `ResumedActivity`，覆盖分屏、自由小窗、PiP、双开 `u999` 与冷启动过渡态）；
+  - 息屏批量清理若采样期间检测到亮屏，立即中止整批并退出息屏休眠；自动策略在亮屏过渡态前台未知时保守 fail-safe 跳过；
+  - 自动策略与一键清理改用轻量批量采样（跳过无用的 `appops`/待机桶/停用列表查询），缩短采样窗口并减少后台耗电；同时在守护诊断日志中详细记录每次强杀与实时拦截依据。
+- **激活后自动关闭「无线调试」，断 Wi-Fi 切流量不再掉线**：
+  - 无线调试成功拉起并连上守护后，若已具备 `WRITE_SECURE_SETTINGS` 且「USB 调试（`adb_enabled`）」开启，自动将 `adb_wifi_enabled` 关回 `0` 并在 `1.2s` 后走 `ping` 验活；若遇到异常机型导致守护退出，则按系统指纹持久化熔断并自动拉回。
+- **修复自动恢复与断连状态同步问题**：
+  - 修复无 Wi-Fi 跳过恢复时仍刷新 30 秒冷却时间，导致随后连上 Wi-Fi 时被冷却拦截的问题；
+  - 修复 `RealGuardController` 在 `sample_apps` 等刷新阶段中途断连仍误报成功并打印 `Daemon launched and attached` 的问题；
+  - `autoRecoverMutex` 内新增并发在线复核防双拉起，`HushAutoRecoverJobService` 正常取消不再误记警告。
+- **USB 网络共享（`rndis,adb`）零常驻自动接管（可选）**：
+  - 新增受系统 `android.permission.DUMP` 权限保护的 `HushUsbAttachReceiver`，配套 `tools/` 下零常驻 Windows PnP 事件触发脚本（仅在 Android USB/ADB 设备插入或切换 `rndis,adb` 时由原生计划任务瞬时触发，空闲内存 0 MB）。
+
 ## 0.2.2 (2026-11-26)
 
 激活重连状态同步修复与顶部提示交互优化：

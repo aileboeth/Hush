@@ -77,13 +77,35 @@ class AndroidSystemBridge : SystemBridge {
     override fun getForegroundPackage(): String? = getForegroundTarget()?.packageName
 
     override fun getForegroundTarget(): AppTarget? {
+        val snap = readLiveForegroundSnapshot()
+        if (snap.foregroundTargets.isNotEmpty()) return snap.foregroundTargets.first()
         val out = execCommand(listOf("dumpsys", "activity", "activities"), timeoutMs = 4000)
         return parseForegroundTarget(out)
     }
 
+    override fun getForegroundTargets(): Set<AppTarget> =
+        readLiveForegroundSnapshot().foregroundTargets
+
     override fun isScreenAwake(): Boolean {
         val out = execCommand(listOf("dumpsys", "power"), timeoutMs = 3000)
         return parseScreenAwake(out)
+    }
+
+    override fun readLiveForegroundSnapshot(): LiveForegroundSnapshot {
+        // Single-fork lightweight snapshot filtering large dumpsys streams inside shell pipes
+        // so live pre-kill verification stays fast (~60-150ms) and captures multi-window,
+        // freeform/PiP, dual-space (u999), and cold-start Splash Screen focus transitions.
+        val cmd = "dumpsys power | grep 'mWakefulness=' | head -n 1; " +
+            "echo '$LIVE_SNAP_WIN_MARKER'; " +
+            "dumpsys window displays | grep -E 'mCurrentFocus|mFocusedApp'; " +
+            "echo '$LIVE_SNAP_ACT_MARKER'; " +
+            "dumpsys activity activities | grep -E 'topResumedActivity|mResumedActivity|ResumedActivity'; " +
+            "true"
+        val (code, out) = execCommandWithCode(listOf("sh", "-c", cmd), timeoutMs = 3_000)
+        if (code != 0) {
+            return LiveForegroundSnapshot(isAwake = true, foregroundTargets = emptySet(), rawAvailable = false)
+        }
+        return parseLiveForegroundSnapshot(out)
     }
 
     override fun getActiveAudioPackages(): Set<String> =
@@ -262,32 +284,49 @@ class AndroidSystemBridge : SystemBridge {
         return result
     }
 
-    override fun sampleTargetsBatch(targets: List<AppTarget>): Map<AppTarget, AppRuntimeSample> {
+    override fun sampleTargetsBatch(
+        targets: List<AppTarget>,
+        includeRestrictions: Boolean,
+    ): Map<AppTarget, AppRuntimeSample> {
         if (targets.isEmpty()) return emptyMap()
-        // 1. Single device-wide `dumpsys meminfo -S`, `ps`, and `dumpsys activity processes` shared across all users
+        // 1. Single device-wide `dumpsys meminfo -S` and `ps` shared across all users.
+        //    Fast policy ticks pass `includeRestrictions = false` to skip 5 extra shell forks
+        //    (processes/appops/standby/disabled) that are only needed for UI inspection.
         val memOut = execCommand(listOf("dumpsys", "meminfo", "-S"), timeoutMs = 15_000)
         val pidToUser = parsePsPidUsers(execCommand(listOf("ps", "-A", "-o", "USER,PID"), timeoutMs = 4_000))
-        val procOut = execCommand(listOf("dumpsys", "activity", "processes"), timeoutMs = 6_000)
+        val procOut = if (includeRestrictions) {
+            execCommand(listOf("dumpsys", "activity", "processes"), timeoutMs = 6_000)
+        } else {
+            ""
+        }
 
         val result = LinkedHashMap<AppTarget, AppRuntimeSample>(targets.size)
         for ((uid, group) in targets.groupBy { it.userId }) {
             val memByPkg = parseBatchMeminfo(memOut, targetUserId = uid, pidToUserId = pidToUser)
-            val bgRestricted = queryRestrictedAppOps("RUN_ANY_IN_BACKGROUND", uid)
-            val wlRestricted = queryRestrictedAppOps("WAKE_LOCK", uid)
-            val buckets = queryAllStandbyBuckets(uid)
-            val disabledPkgs = queryDisabledPackages(uid)
-            val frozenPkgs = parseFrozenPackagesFromProcesses(procOut, targetUserId = uid)
+            val bgRestricted = if (includeRestrictions) queryRestrictedAppOps("RUN_ANY_IN_BACKGROUND", uid) else emptySet()
+            val wlRestricted = if (includeRestrictions) queryRestrictedAppOps("WAKE_LOCK", uid) else emptySet()
+            val buckets = if (includeRestrictions) queryAllStandbyBuckets(uid) else emptyMap()
+            val disabledPkgs = if (includeRestrictions) queryDisabledPackages(uid) else emptySet()
+            val frozenPkgs = if (includeRestrictions) {
+                parseFrozenPackagesFromProcesses(procOut, targetUserId = uid)
+            } else {
+                emptySet()
+            }
 
             for (target in group) {
                 val pkg = target.packageName
                 val agg = memByPkg[pkg]
                 val bucket = buckets[pkg] ?: StandbyBucket.UNKNOWN
-                val restriction = AppRestriction(
-                    restrictBackground = pkg in bgRestricted,
-                    restrictWakeLock = pkg in wlRestricted,
-                    restrictedBucket = bucket == StandbyBucket.RESTRICTED,
-                    disableApp = pkg in disabledPkgs,
-                )
+                val restriction = if (includeRestrictions) {
+                    AppRestriction(
+                        restrictBackground = pkg in bgRestricted,
+                        restrictWakeLock = pkg in wlRestricted,
+                        restrictedBucket = bucket == StandbyBucket.RESTRICTED,
+                        disableApp = pkg in disabledPkgs,
+                    )
+                } else {
+                    AppRestriction()
+                }
                 result[target] = AppRuntimeSample(
                     packageName = pkg,
                     userId = uid,
@@ -650,12 +689,17 @@ class AndroidSystemBridge : SystemBridge {
         private const val FLAG_FULL = 0x400
         private const val FLAG_PROFILE = 0x1000
         private const val PER_USER_RANGE = 100_000
+        internal const val LIVE_SNAP_WIN_MARKER = "---HUSH_LIVE_WIN---"
+        internal const val LIVE_SNAP_ACT_MARKER = "---HUSH_LIVE_ACT---"
 
         private val PM_USER_LINE_REGEX = Regex("""UserInfo\{(\d+):([^:]*):([0-9a-fA-F]+)\}(?:\s+(running))?""")
         private val PS_USER_PREFIX_REGEX = Regex("""^u(\d+)_""")
         private val UID_PKG_REGEX = Regex("""^package:(\S+)\s+uid:(\d+)""")
         private val RESUMED_ACTIVITY_TARGET_REGEX = Regex("""(?:topResumedActivity|mResumedActivity|ResumedActivity)[=:][^\n]*?\bu(\d+)\s+([a-zA-Z0-9_.]+)/""")
         private val RESUMED_ACTIVITY_REGEX = Regex("""(?:topResumedActivity|mResumedActivity|ResumedActivity)[=:][^\n]*?\s+([a-zA-Z0-9_.]+)/""")
+        private val WINDOW_FOCUS_TARGET_REGEX = Regex("""(?:mCurrentFocus|mFocusedApp)\s*=\s*[^\n]*?\bu(\d+)\s+([a-zA-Z][a-zA-Z0-9_]*(?:\.[a-zA-Z0-9_]+)+)/""")
+        private val WINDOW_SPLASH_TARGET_REGEX = Regex("""mCurrentFocus\s*=\s*[^\n]*?\bu(\d+)\s+Splash Screen\s+([a-zA-Z][a-zA-Z0-9_]*(?:\.[a-zA-Z0-9_]+)+)\b""")
+        private val WINDOW_FOCUS_FALLBACK_REGEX = Regex("""(?:mCurrentFocus|mFocusedApp)\s*=\s*[^\n]*?\s([a-zA-Z][a-zA-Z0-9_]*(?:\.[a-zA-Z0-9_]+)+)/""")
         private val TOTAL_PSS_REGEX = Regex("""TOTAL PSS:\s+(\d+)""")
         private val TOTAL_SWAP_PSS_REGEX = Regex("""TOTAL SWAP PSS:\s+(\d+)""")
         private val MEMINFO_PID_REGEX = Regex("""\*\* MEMINFO in pid (\d+) \[([^\]]+)\] \*\*""")
@@ -1240,18 +1284,91 @@ class AndroidSystemBridge : SystemBridge {
         internal fun parseForegroundPackage(dumpsysActivitiesOutput: String): String? =
             parseForegroundTarget(dumpsysActivitiesOutput)?.packageName
 
-        internal fun parseForegroundTarget(dumpsysActivitiesOutput: String): AppTarget? {
+        internal fun parseForegroundTarget(dumpsysActivitiesOutput: String): AppTarget? =
+            parseForegroundTargets(dumpsysActivitiesOutput).firstOrNull()
+
+        /**
+         * Collects ALL visible/resumed/focused app targets across displays, split-screen, freeform
+         * floating windows, PiP, dual-space (`u999`), and Android 12+ cold-start `Splash Screen`
+         * focus windows. `topResumedActivity` is ordered first for primary-foreground consumers.
+         */
+        internal fun parseForegroundTargets(
+            dumpsysActivitiesOutput: String,
+            dumpsysWindowOutput: String = "",
+        ): Set<AppTarget> {
+            val topResumed = LinkedHashSet<AppTarget>()
+            val otherResumed = LinkedHashSet<AppTarget>()
             for (line in dumpsysActivitiesOutput.lineSequence()) {
                 if (!line.contains("ResumedActivity")) continue
                 val um = RESUMED_ACTIVITY_TARGET_REGEX.find(line)
+                val target = if (um != null) {
+                    val uid = um.groupValues[1].toIntOrNull() ?: 0
+                    AppTarget(um.groupValues[2], uid)
+                } else {
+                    val m = RESUMED_ACTIVITY_REGEX.find(line)
+                    if (m != null) AppTarget(m.groupValues[1], 0) else null
+                } ?: continue
+                if (line.contains("topResumedActivity")) {
+                    topResumed.add(target)
+                } else {
+                    otherResumed.add(target)
+                }
+            }
+
+            val windowTargets = parseWindowFocusTargets(dumpsysWindowOutput)
+            val result = LinkedHashSet<AppTarget>(topResumed.size + otherResumed.size + windowTargets.size)
+            result.addAll(topResumed)
+            result.addAll(windowTargets)
+            result.addAll(otherResumed)
+            return result
+        }
+
+        internal fun parseWindowFocusTargets(dumpsysWindowOutput: String): Set<AppTarget> {
+            if (dumpsysWindowOutput.isBlank()) return emptySet()
+            val result = LinkedHashSet<AppTarget>()
+            for (line in dumpsysWindowOutput.lineSequence()) {
+                if (!line.contains("mCurrentFocus") && !line.contains("mFocusedApp")) continue
+                val um = WINDOW_FOCUS_TARGET_REGEX.find(line)
                 if (um != null) {
                     val uid = um.groupValues[1].toIntOrNull() ?: 0
-                    return AppTarget(um.groupValues[2], uid)
+                    result.add(AppTarget(um.groupValues[2], uid))
+                    continue
                 }
-                val m = RESUMED_ACTIVITY_REGEX.find(line)
-                if (m != null) return AppTarget(m.groupValues[1], 0)
+                val splash = WINDOW_SPLASH_TARGET_REGEX.find(line)
+                if (splash != null) {
+                    val uid = splash.groupValues[1].toIntOrNull() ?: 0
+                    result.add(AppTarget(splash.groupValues[2], uid))
+                    continue
+                }
+                val fb = WINDOW_FOCUS_FALLBACK_REGEX.find(line)
+                if (fb != null) {
+                    result.add(AppTarget(fb.groupValues[1], 0))
+                }
             }
-            return null
+            return result
+        }
+
+        internal fun parseLiveForegroundSnapshot(combinedOutput: String): LiveForegroundSnapshot {
+            val winIdx = combinedOutput.indexOf(LIVE_SNAP_WIN_MARKER)
+            val actIdx = combinedOutput.indexOf(LIVE_SNAP_ACT_MARKER)
+            if (winIdx < 0 || actIdx < 0 || actIdx <= winIdx) {
+                return LiveForegroundSnapshot(isAwake = true, foregroundTargets = emptySet(), rawAvailable = false)
+            }
+            val powerPart = combinedOutput.substring(0, winIdx)
+            val windowPart = combinedOutput.substring(winIdx + LIVE_SNAP_WIN_MARKER.length, actIdx)
+            val actPart = combinedOutput.substring(actIdx + LIVE_SNAP_ACT_MARKER.length)
+
+            val hasWakefulness = powerPart.contains("mWakefulness=")
+            val awake = parseScreenAwake(powerPart)
+            val fgTargets = parseForegroundTargets(
+                dumpsysActivitiesOutput = actPart,
+                dumpsysWindowOutput = windowPart,
+            )
+            return LiveForegroundSnapshot(
+                isAwake = awake,
+                foregroundTargets = fgTargets,
+                rawAvailable = hasWakefulness || fgTargets.isNotEmpty(),
+            )
         }
 
         internal fun parseScreenAwake(dumpsysPowerOutput: String): Boolean {

@@ -6,6 +6,7 @@ import android.net.Network
 import android.net.NetworkCapabilities
 import android.net.NetworkRequest
 import com.aileboeth.hush.BuildConfig
+import com.aileboeth.hush.bootstrap.WifiUnavailableException
 import com.aileboeth.hush.contract.AppGroup
 import com.aileboeth.hush.contract.AppKey
 import com.aileboeth.hush.contract.AppRestriction
@@ -22,6 +23,7 @@ import com.aileboeth.hush.contract.PolicyConfig
 import com.aileboeth.hush.contract.RuleCleanupResult
 import com.aileboeth.hush.contract.SecondaryUserInfo
 import com.aileboeth.hush.design.formatMemoryKb
+import com.aileboeth.hush.design.isWifiConnected
 import com.aileboeth.hush.update.AppUpdater
 import com.aileboeth.hush.update.ReleaseInfo
 import com.aileboeth.hush.update.UpdateState
@@ -250,8 +252,7 @@ class HushStore(
                     // Stop outdated daemon without marking userExplicitlyStopped = true so Wi-Fi auto-recover remains enabled.
                     guard.stopDaemon()
                     delay(500L)
-                    lastAutoRecoverAttemptMs = System.currentTimeMillis()
-                    val recovered = bootstrap.autoRecoverOnWifi(timeoutMs = 6_500L)
+                    val recovered = attemptAutoRecoverOnWifi(timeoutMs = 6_500L, respectCooldown = false)
                     if (recovered.isSuccess) {
                         notify("守护进程已自动升级至 v${BuildConfig.VERSION_NAME}")
                     } else {
@@ -290,15 +291,32 @@ class HushStore(
         }
     }
 
+    private suspend fun attemptAutoRecoverOnWifi(
+        timeoutMs: Long,
+        respectCooldown: Boolean,
+    ): Result<Unit> {
+        if (!graph.isPreviewMode && !isWifiConnected(appContext)) {
+            HushLog.i("Bootstrap", "Auto-recover skipped: Wi-Fi not connected")
+            return Result.failure(WifiUnavailableException())
+        }
+        val now = System.currentTimeMillis()
+        if (respectCooldown && now - lastAutoRecoverAttemptMs < AUTO_RECOVER_COOLDOWN_MS) {
+            return Result.failure(IllegalStateException("自动恢复冷却中"))
+        }
+        val res = bootstrap.autoRecoverOnWifi(timeoutMs = timeoutMs)
+        // Only consume cooldown when an actual Wi-Fi recovery attempt occurred—NEVER when skipped for no Wi-Fi.
+        if (res.exceptionOrNull() !is WifiUnavailableException) {
+            lastAutoRecoverAttemptMs = System.currentTimeMillis()
+        }
+        return res
+    }
+
     private suspend fun trySilentWifiAutoRecover(
         timeoutMs: Long = 5_000L,
         silentNotice: Boolean = false,
     ): Boolean {
         if (userExplicitlyStopped || !_uiState.value.hasPairedBefore) return false
-        val now = System.currentTimeMillis()
-        if (now - lastAutoRecoverAttemptMs < AUTO_RECOVER_COOLDOWN_MS) return false
-        lastAutoRecoverAttemptMs = now
-        val res = bootstrap.autoRecoverOnWifi(timeoutMs = timeoutMs)
+        val res = attemptAutoRecoverOnWifi(timeoutMs = timeoutMs, respectCooldown = true)
         if (res.isSuccess) {
             if (!silentNotice) {
                 notify("已自动恢复后台守护进程")
@@ -481,8 +499,7 @@ class HushStore(
                 return@launch
             }
             if (_uiState.value.hasPairedBefore) {
-                lastAutoRecoverAttemptMs = System.currentTimeMillis()
-                val recovered = bootstrap.autoRecoverOnWifi(timeoutMs = 5_500L)
+                val recovered = attemptAutoRecoverOnWifi(timeoutMs = 5_500L, respectCooldown = false)
                 _uiState.update { it.copy(isReconnecting = false) }
                 if (recovered.isSuccess) {
                     notify("已通过无线调试自动恢复守护进程")
@@ -690,9 +707,8 @@ class HushStore(
                     bootstrap.hasPairedBefore.value
                 ) {
                     triedAutoRecover = true
-                    lastAutoRecoverAttemptMs = System.currentTimeMillis()
                     HushLog.i("External", "Daemon offline on external clean; attempting Wi-Fi auto-recover")
-                    val recovered = bootstrap.autoRecoverOnWifi(timeoutMs = 5_500L)
+                    val recovered = attemptAutoRecoverOnWifi(timeoutMs = 5_500L, respectCooldown = false)
                     if (recovered.isSuccess && guard.daemonStatus.value !is DaemonStatus.Running) {
                         guard.reconnect()
                     }
@@ -711,9 +727,8 @@ class HushStore(
                 !userExplicitlyStopped &&
                 bootstrap.hasPairedBefore.value
             ) {
-                lastAutoRecoverAttemptMs = System.currentTimeMillis()
                 HushLog.i("External", "Daemon disconnected during external clean; attempting Wi-Fi auto-recover")
-                if (bootstrap.autoRecoverOnWifi(timeoutMs = 5_500L).isSuccess) {
+                if (attemptAutoRecoverOnWifi(timeoutMs = 5_500L, respectCooldown = false).isSuccess) {
                     if (guard.daemonStatus.value !is DaemonStatus.Running) {
                         guard.reconnect()
                     }
@@ -973,6 +988,39 @@ class HushStore(
                 onFailure = { err -> notify(err.message ?: "手动连接失败", isError = true) },
             )
         }
+    }
+
+    /**
+     * Silent attach entry point invoked by [com.aileboeth.hush.HushUsbAttachReceiver] (protected by
+     * `android.permission.DUMP`) after a USB-tethering / ADB trigger launches `hush_daemon`.
+     */
+    suspend fun attachDaemonFromUsbBroadcast(
+        port: Int,
+        token: String,
+        force: Boolean = false,
+    ): Boolean {
+        if (graph.isPreviewMode) return false
+        if (!force && userExplicitlyStopped) {
+            HushLog.i("UsbAttach", "Ignored USB attach broadcast on port=$port because user explicitly stopped daemon")
+            return false
+        }
+        setUserStopped(false)
+        val res = bootstrap.attachManualDaemon(port, token)
+        return res.fold(
+            onSuccess = {
+                HushLog.i("UsbAttach", "Attached USB-launched daemon on loopback port=$port")
+                hasInitializedGuardState = true
+                pushWidgetsFromGuard(statusHint = null)
+                if (isForegrounded) {
+                    notify("已通过 USB 自动恢复后台守护")
+                }
+                true
+            },
+            onFailure = { err ->
+                HushLog.w("UsbAttach", "Failed to attach USB-launched daemon on port=$port", err)
+                false
+            },
+        )
     }
 
     fun openDisclaimerDialog() {

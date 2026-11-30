@@ -7,6 +7,7 @@ import android.app.job.JobService
 import android.content.ComponentName
 import android.content.Context
 import com.aileboeth.hush.contract.HushLog
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -32,6 +33,8 @@ class HushAutoRecoverJobService : JobService() {
         runningJob = scope.launch {
             try {
                 app.store.runBackgroundWatchdogCheck()
+            } catch (ce: CancellationException) {
+                throw ce
             } catch (t: Throwable) {
                 HushLog.w("Watchdog", "Background auto-recover job failed", t)
             } finally {

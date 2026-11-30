@@ -7,6 +7,7 @@ import android.net.ConnectivityManager
 import android.net.Network
 import android.net.NetworkCapabilities
 import android.os.Build
+import android.provider.Settings
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
@@ -504,8 +505,26 @@ fun ActivationSheetContent(
                             }
                         }
                         Spacer(Modifier.height(10.dp))
+                        val usbDebugOn = remember(bootState, isReadyOnline) {
+                            runCatching {
+                                Settings.Global.getInt(context.contentResolver, Settings.Global.ADB_ENABLED, 0) == 1
+                            }.getOrDefault(false)
+                        }
+                        val wifiDebugOn = remember(bootState, isReadyOnline) {
+                            runCatching {
+                                Settings.Global.getInt(context.contentResolver, "adb_wifi_enabled", 0) == 1
+                            }.getOrDefault(false)
+                        }
+                        val keepAliveTip = when {
+                            usbDebugOn && !wifiDebugOn ->
+                                "保活状态良好：已自动关闭「无线调试」并保持「USB 调试」开启，断开 Wi-Fi 切 5G 流量时守护可稳定保活；切勿关闭「开发者选项」总开关。"
+                            !usbDebugOn ->
+                                "保活提示：切勿关闭「开发者选项」总开关；建议开启「USB 调试」，开启后 Hush 每次激活会自动关闭「无线调试」，防止断开 Wi-Fi 时掉线。"
+                            else ->
+                                "保活提示：切勿关闭「开发者选项」总开关；若断开 Wi-Fi 时掉线，可手动关闭「无线调试」（保留「USB 调试」开启）或用下方「电脑 USB 命令行」启动。"
+                        }
                         Text(
-                            text = "保活提示：切勿关闭「开发者选项」总开关；部分新系统（如 OriginOS 6 / Android 16）断开 Wi-Fi 时会停止无线调试拉起的进程，若长期用流量推荐使用下方「电脑 USB 命令行」启动一次。",
+                            text = keepAliveTip,
                             style = HushType.micro,
                             color = c.textTertiary,
                         )

@@ -46,6 +46,9 @@ class PolicyEngineTest {
         var sampleCalls: Int = 0
         var killAllCalls: Int = 0
         var killAllExtraFreedKb: Long = 0L
+        var liveRawAvailable: Boolean = true
+        var fgTargetsOverride: Set<AppTarget>? = null
+        var onBeforeSampleBatch: (() -> Unit)? = null
 
         override fun nowMs(): Long = timeMs
         override fun currentPid(): Int = 4242
@@ -54,12 +57,28 @@ class PolicyEngineTest {
         override fun readMemoryOverview(): MemoryOverview = memory
         override fun getForegroundPackage(): String? = fgPkg
         override fun getForegroundTarget(): AppTarget? = fgTarget ?: super.getForegroundTarget()
+        override fun getForegroundTargets(): Set<AppTarget> =
+            fgTargetsOverride ?: super.getForegroundTargets()
         override fun isScreenAwake(): Boolean = awake
+        override fun readLiveForegroundSnapshot(): LiveForegroundSnapshot =
+            LiveForegroundSnapshot(
+                isAwake = awake,
+                foregroundTargets = getForegroundTargets(),
+                rawAvailable = liveRawAvailable,
+            )
         override fun getActiveAudioPackages(): Set<String> = activeAudio
         override fun getActiveAudioTargets(): Set<AppTarget> = audioTargetsOverride ?: super.getActiveAudioTargets()
         override fun getProtectedActiveTargets(): Set<AppTarget> = protectedActive
         override fun listUserPackages(): Set<String> = runningPss.keys.filter { '@' !in it }.toSet()
         override fun listClonePackages(): List<AppTarget> = clonePackages
+
+        override fun sampleTargetsBatch(
+            targets: List<AppTarget>,
+            includeRestrictions: Boolean,
+        ): Map<AppTarget, AppRuntimeSample> {
+            onBeforeSampleBatch?.invoke()
+            return super.sampleTargetsBatch(targets, includeRestrictions)
+        }
 
         override fun samplePackage(packageName: String, userId: Int): AppRuntimeSample {
             sampleCalls++
@@ -784,5 +803,190 @@ class PolicyEngineTest {
             (15 downTo 4).map { "com.example.app$it" },
             many.cleanedLabels,
         )
+    }
+
+    @Test
+    fun forceStopClearsStaleForegroundTimestampSoFreshLaunchIsNeverInstaKilled() {
+        val bridge = FakeBridge()
+        val douyin = "com.ss.android.ugc.aweme"
+        bridge.runningPss[douyin] = 900_000L
+
+        val engine = PolicyEngine(
+            bridge = bridge,
+            initialConfig = AppConfigSnapshot(
+                appGroups = mapOf(douyin to AppGroup.FORCE_STOP),
+                policy = PolicyConfig(
+                    backgroundTimeoutMinutes = 3,
+                    screenOffCleanupEnabled = true,
+                    screenOffDelayMinutes = 2,
+                    memoryPressureEnabled = false,
+                ),
+            ),
+        )
+
+        // 1. User watches Douyin, returns to launcher, then turns screen off -> screen-off cleanup kills Douyin
+        bridge.fgPkg = douyin
+        engine.tick()
+        bridge.fgPkg = "com.bbk.launcher2"
+        bridge.timeMs += 10_000L
+        engine.tick()
+
+        bridge.awake = false
+        bridge.timeMs += 5_000L
+        engine.tick()
+        bridge.timeMs += 3 * 60_000L
+        engine.tick()
+        assertEquals(listOf(douyin), bridge.forceStopped)
+        assertTrue(engine.isScreenOffSleeping)
+        bridge.forceStopped.clear()
+
+        // 2. One hour later, user wakes screen and taps Douyin icon:
+        //    tick() starts while launcher is still foreground, and Douyin process spawns right as sampling runs.
+        //    Because lastForegroundMs[douyin] was cleared on forceStop, Douyin MUST NOT inherit the 1h-old timestamp!
+        bridge.awake = true
+        bridge.timeMs += 60 * 60_000L
+        bridge.fgPkg = "com.bbk.launcher2"
+        bridge.onBeforeSampleBatch = {
+            bridge.runningPss[douyin] = 450_000L
+        }
+        engine.tick()
+        bridge.onBeforeSampleBatch = null
+
+        assertTrue("Freshly launched app must NOT be insta-killed using stale pre-kill timestamp", bridge.forceStopped.isEmpty())
+        assertTrue(bridge.runningPss.containsKey(douyin))
+    }
+
+    @Test
+    fun liveForegroundRecheckAbortsToctouForceStopWhenUserOpensAppMidSampling() {
+        val bridge = FakeBridge()
+        val douyin = "com.ss.android.ugc.aweme"
+        val shop = "com.example.shop"
+        bridge.runningPss[douyin] = 1_100_000L
+        bridge.runningPss[shop] = 500_000L
+
+        val engine = PolicyEngine(
+            bridge = bridge,
+            initialConfig = AppConfigSnapshot(
+                appGroups = mapOf(
+                    douyin to AppGroup.FORCE_STOP,
+                    shop to AppGroup.FORCE_STOP,
+                ),
+                policy = PolicyConfig(
+                    backgroundTimeoutMinutes = 3,
+                    memoryPressureEnabled = true,
+                    managedBudgetMb = 300,
+                ),
+            ),
+        )
+
+        // Both apps were used earlier and moved to background for 5 minutes
+        bridge.fgPkg = douyin
+        engine.tick()
+        bridge.fgPkg = shop
+        bridge.timeMs += 10_000L
+        engine.tick()
+        bridge.fgPkg = "com.bbk.launcher2"
+        bridge.timeMs += 10_000L
+        engine.tick()
+
+        // 5 minutes later: tick() begins while launcher is foreground, then user taps Douyin during slow sampling!
+        bridge.timeMs += 5 * 60_000L
+        bridge.onBeforeSampleBatch = {
+            bridge.fgPkg = douyin
+        }
+        engine.tick()
+        bridge.onBeforeSampleBatch = null
+
+        // Live pre-kill recheck MUST abort force-stop on Douyin while still cleaning idle shop!
+        assertFalse("Douyin opened mid-sampling MUST NOT be killed", douyin in bridge.forceStopped)
+        assertTrue(bridge.runningPss.containsKey(douyin))
+        assertEquals(listOf(shop), bridge.forceStopped)
+    }
+
+    @Test
+    fun screenOffCleanupAbortsEntireBatchIfScreenWakesUpDuringSampling() {
+        val bridge = FakeBridge()
+        val douyin = "com.ss.android.ugc.aweme"
+        val shop = "com.example.shop"
+        bridge.runningPss[douyin] = 950_000L
+        bridge.runningPss[shop] = 400_000L
+
+        val engine = PolicyEngine(
+            bridge = bridge,
+            initialConfig = AppConfigSnapshot(
+                appGroups = mapOf(
+                    douyin to AppGroup.FORCE_STOP,
+                    shop to AppGroup.FORCE_STOP,
+                ),
+                policy = PolicyConfig(
+                    screenOffCleanupEnabled = true,
+                    screenOffDelayMinutes = 2,
+                    memoryPressureEnabled = false,
+                ),
+            ),
+        )
+
+        bridge.awake = false
+        engine.tick()
+        bridge.timeMs += 3 * 60_000L
+
+        // Screen wakes up and user opens Douyin while screen-off tick is sampling!
+        bridge.onBeforeSampleBatch = {
+            bridge.awake = true
+            bridge.fgPkg = douyin
+        }
+        engine.tick()
+        bridge.onBeforeSampleBatch = null
+
+        assertTrue("Screen-off batch must abort cleanly when user wakes screen", bridge.forceStopped.isEmpty())
+        assertFalse("Engine must not enter screen-off sleep after aborted wake", engine.isScreenOffSleeping)
+        assertTrue(bridge.runningPss.containsKey(douyin))
+        assertTrue(bridge.runningPss.containsKey(shop))
+    }
+
+    @Test
+    fun failSafeSkipsAutoForceStopWhenLiveForegroundUnknownWhileAwakeAndProtectsManualRunMidSwitch() {
+        val bridge = FakeBridge()
+        val douyin = "com.ss.android.ugc.aweme"
+        bridge.runningPss[douyin] = 800_000L
+
+        val engine = PolicyEngine(
+            bridge = bridge,
+            initialConfig = AppConfigSnapshot(
+                appGroups = mapOf(douyin to AppGroup.FORCE_STOP),
+                policy = PolicyConfig(
+                    backgroundTimeoutMinutes = 3,
+                    memoryPressureEnabled = false,
+                    quickCleanIncludeUnset = false,
+                ),
+            ),
+        )
+
+        bridge.fgPkg = douyin
+        engine.tick()
+        bridge.fgPkg = "com.bbk.launcher2"
+        bridge.timeMs += 10_000L
+        engine.tick()
+
+        // 5 minutes later, during sampling, transition state yields empty live foreground while screen is awake
+        bridge.timeMs += 5 * 60_000L
+        bridge.onBeforeSampleBatch = {
+            bridge.fgPkg = null
+            bridge.fgTargetsOverride = emptySet()
+        }
+        engine.tick()
+        bridge.onBeforeSampleBatch = null
+        assertTrue("Auto policy must fail-safe skip when live foreground is empty while awake", bridge.forceStopped.isEmpty())
+
+        // Manual run-rules-now also rechecks live foreground before force-stop: opening Douyin mid-clean protects it!
+        bridge.fgTargetsOverride = null
+        bridge.fgPkg = "com.bbk.launcher2"
+        bridge.onBeforeSampleBatch = {
+            bridge.fgPkg = douyin
+        }
+        val manualRes = engine.manualRunRulesNow().getOrThrow()
+        bridge.onBeforeSampleBatch = null
+        assertEquals(0, manualRes.forceStoppedCount)
+        assertTrue(bridge.runningPss.containsKey(douyin))
     }
 }

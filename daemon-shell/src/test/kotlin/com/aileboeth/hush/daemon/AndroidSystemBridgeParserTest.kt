@@ -311,4 +311,53 @@ class AndroidSystemBridgeParserTest {
         assertTrue(com.aileboeth.hush.contract.AppTarget("com.example.locked2", 0) in settingsLocked)
         assertFalse(com.aileboeth.hush.contract.AppTarget("com.example.notlocked", 0) in settingsLocked)
     }
+
+    @Test
+    fun parsesMultiWindowForegroundTargetsSplashScreenFocusAndLiveSnapshot() {
+        val activitiesOut = """
+            mResumedActivity: ActivityRecord{111 u0 com.bbk.launcher2/.Launcher t1}
+            mResumedActivity: ActivityRecord{222 u999 com.tencent.mm/.ui.LauncherUI t88}
+            topResumedActivity=ActivityRecord{333 u0 com.ss.android.ugc.aweme/.main.MainActivity t99}
+        """.trimIndent()
+        val windowOut = """
+            mCurrentFocus=Window{444 u0 Splash Screen com.ss.android.ugc.aweme}
+            mFocusedApp=ActivityRecord{555 u0 com.example.floatwin/.OverlayActivity t101}
+        """.trimIndent()
+
+        // topResumedActivity must be ordered first for single-target callers
+        val primary = AndroidSystemBridge.parseForegroundTarget(activitiesOut)
+        assertEquals(com.aileboeth.hush.contract.AppTarget("com.ss.android.ugc.aweme", 0), primary)
+
+        val allTargets = AndroidSystemBridge.parseForegroundTargets(activitiesOut, windowOut)
+        assertTrue(com.aileboeth.hush.contract.AppTarget("com.ss.android.ugc.aweme", 0) in allTargets)
+        assertTrue(com.aileboeth.hush.contract.AppTarget("com.bbk.launcher2", 0) in allTargets)
+        assertTrue(com.aileboeth.hush.contract.AppTarget("com.tencent.mm", 999) in allTargets)
+        assertTrue(com.aileboeth.hush.contract.AppTarget("com.example.floatwin", 0) in allTargets)
+
+        val awakeCombined = buildString {
+            appendLine("  mWakefulness=Awake")
+            appendLine(AndroidSystemBridge.LIVE_SNAP_WIN_MARKER)
+            appendLine("  mCurrentFocus=Window{999 u0 Splash Screen com.ss.android.ugc.aweme}")
+            appendLine(AndroidSystemBridge.LIVE_SNAP_ACT_MARKER)
+            appendLine("  topResumedActivity=null")
+        }
+        val liveAwake = AndroidSystemBridge.parseLiveForegroundSnapshot(awakeCombined)
+        assertTrue(liveAwake.rawAvailable)
+        assertTrue(liveAwake.isAwake)
+        assertTrue(com.aileboeth.hush.contract.AppTarget("com.ss.android.ugc.aweme", 0) in liveAwake.foregroundTargets)
+
+        val asleepCombined = buildString {
+            appendLine("  mWakefulness=Asleep")
+            appendLine(AndroidSystemBridge.LIVE_SNAP_WIN_MARKER)
+            appendLine(AndroidSystemBridge.LIVE_SNAP_ACT_MARKER)
+        }
+        val liveAsleep = AndroidSystemBridge.parseLiveForegroundSnapshot(asleepCombined)
+        assertTrue(liveAsleep.rawAvailable)
+        assertFalse(liveAsleep.isAwake)
+        assertTrue(liveAsleep.foregroundTargets.isEmpty())
+
+        val truncated = AndroidSystemBridge.parseLiveForegroundSnapshot("")
+        assertFalse(truncated.rawAvailable)
+        assertTrue(truncated.isAwake)
+    }
 }
