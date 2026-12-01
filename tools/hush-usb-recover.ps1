@@ -3,26 +3,57 @@
     One-shot, zero-resident USB ADB auto-recover helper for Hush (com.aileboeth.hush).
 
 .DESCRIPTION
-    Designed to be triggered ONLY when Windows detects a USB ADB device arrival / USB tethering
-    (rndis,adb) re-enumeration via Task Scheduler (Microsoft-Windows-Kernel-PnP/Configuration
-    Event ID 410). Runs for ~1-2 seconds and exits immediately -> 0 MB resident memory when idle.
+    Designed to be triggered ONLY on Windows native USB/RNDIS/MTP/PnP events via Task Scheduler.
+    Runs for ~0.1-2 seconds and exits immediately -> 0 MB resident memory when idle.
 
-    For each authorized USB Android device with Hush installed:
-      1. Checks if `hush_daemon` is already running; if so, leaves it untouched.
-      2. Otherwise launches `hush_daemon` detached with a fresh 256-bit random token via stdin.
-      3. Hands the bound loopback port + token to Hush's DUMP-protected `HushUsbAttachReceiver`.
+    Fast path on non-Android events (e.g. onboard Ethernet, Bluetooth sleep/wake, USB unplug):
+      - Checks `pnputil /enum-devices /connected /ids` (~75 ms) for the universal USB ADB
+        interface descriptor (`Class_ff&SubClass_42&Prot_01`).
+      - Exits immediately without ever starting `adb.exe` if no USB ADB device is connected.
+
+    For each authorized physical USB Android device with Hush installed:
+      1. Polls briefly if `adbd` is still finishing a USB mode transition (`rndis,adb` / `offline`).
+      2. Checks if `hush_daemon` is already running; if so, leaves it untouched.
+      3. Otherwise launches `hush_daemon` detached with a fresh 256-bit random token via stdin.
+      4. Hands the bound loopback port + token to Hush's DUMP-protected `HushUsbAttachReceiver`.
 #>
 [CmdletBinding()]
 param(
     [string]$AdbPath = "",
     [string]$Serial = "",
-    [int]$DelayMs = 1500,
+    [int]$DelayMs = 0,
+    [int]$MaxWaitAdbMs = 6000,
     [switch]$Force,
-    [switch]$StopAdbServerAfter
+    [switch]$StopAdbServerAfter,
+    [switch]$SkipPnpPrecheck
 )
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = "Stop"
+
+$script:LogPath = Join-Path $env:LOCALAPPDATA "Hush\usb-recover.log"
+$script:StampPath = Join-Path $env:LOCALAPPDATA "Hush\.last-usb-check"
+
+function Write-HushLog([string]$Message) {
+    try {
+        $dir = Split-Path -Parent $script:LogPath
+        if (-not (Test-Path -LiteralPath $dir)) {
+            [void](New-Item -ItemType Directory -Path $dir -Force)
+        }
+        $ts = (Get-Date).ToString("yyyy-MM-dd HH:mm:ss.fff")
+        $line = "[$ts] $Message"
+        $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+        [System.IO.File]::AppendAllText($script:LogPath, $line + [Environment]::NewLine, $utf8NoBom)
+
+        $all = [System.IO.File]::ReadAllLines($script:LogPath, $utf8NoBom)
+        if ($all.Length -gt 250) {
+            $trimmed = $all[($all.Length - 200)..($all.Length - 1)]
+            [System.IO.File]::WriteAllLines($script:LogPath, $trimmed, $utf8NoBom)
+        }
+    } catch {
+        # Never fail recovery because of diagnostics logging
+    }
+}
 
 function Resolve-AdbPath([string]$ExplicitPath) {
     if ($ExplicitPath -and (Test-Path -LiteralPath $ExplicitPath)) {
@@ -92,6 +123,74 @@ function Invoke-ProcessCapture {
     }
 }
 
+function Get-ConnectedUsbAdbSignature {
+    $pnputil = Join-Path $env:SystemRoot "System32\pnputil.exe"
+    if (-not (Test-Path -LiteralPath $pnputil)) {
+        return "PNPUTIL_UNAVAILABLE"
+    }
+    $res = Invoke-ProcessCapture -FilePath $pnputil -Arguments @("/enum-devices", "/connected", "/ids") -TimeoutMs 5000
+    if ($res.ExitCode -ne 0) {
+        return "PNPUTIL_UNAVAILABLE"
+    }
+    # Universal USB ADB interface descriptor across all Android OEMs (Class 0xFF, SubClass 0x42, Protocol 0x01)
+    $ids = New-Object System.Collections.Generic.List[string]
+    $currentInstance = $null
+    $matchedCurrent = $false
+    foreach ($line in ($res.StdOut -split "`r?`n")) {
+        if ($line -match '^\s*Instance ID:\s*(.+)$') {
+            if ($matchedCurrent -and $currentInstance) {
+                $ids.Add($currentInstance)
+            }
+            $currentInstance = $Matches[1].Trim()
+            $matchedCurrent = $false
+        } elseif ($line -imatch 'Class_ff&SubClass_42&Prot_01') {
+            $matchedCurrent = $true
+        }
+    }
+    if ($matchedCurrent -and $currentInstance) {
+        $ids.Add($currentInstance)
+    }
+    if ($ids.Count -eq 0) {
+        return $null
+    }
+    return (($ids | Sort-Object -Unique) -join ";")
+}
+
+function Test-ConnectedUsbAdbDevice {
+    return ($null -ne (Get-ConnectedUsbAdbSignature))
+}
+
+function Test-RecentDuplicateCheck([string]$Signature, [int]$WindowSec = 8) {
+    if ([string]::IsNullOrWhiteSpace($Signature) -or $Signature -eq "PNPUTIL_UNAVAILABLE") {
+        return $false
+    }
+    try {
+        if (-not (Test-Path -LiteralPath $script:StampPath)) { return $false }
+        $raw = [System.IO.File]::ReadAllText($script:StampPath, [System.Text.Encoding]::UTF8).Trim()
+        $parts = $raw -split '\|', 2
+        if ($parts.Length -ne 2) { return $false }
+        $prevTicks = [long]$parts[0]
+        $prevSig = $parts[1]
+        if ($prevSig -ne $Signature) { return $false }
+        $elapsed = ([DateTime]::UtcNow - [DateTime]::FromBinary($prevTicks)).TotalSeconds
+        return ($elapsed -ge 0 -and $elapsed -lt $WindowSec)
+    } catch {
+        return $false
+    }
+}
+
+function Save-CheckStamp([string]$Signature) {
+    if ([string]::IsNullOrWhiteSpace($Signature) -or $Signature -eq "PNPUTIL_UNAVAILABLE") { return }
+    try {
+        $dir = Split-Path -Parent $script:StampPath
+        if (-not (Test-Path -LiteralPath $dir)) {
+            [void](New-Item -ItemType Directory -Path $dir -Force)
+        }
+        $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+        [System.IO.File]::WriteAllText($script:StampPath, "$([DateTime]::UtcNow.ToBinary())|$Signature", $utf8NoBom)
+    } catch {}
+}
+
 function New-RandomHexToken {
     $bytes = New-Object byte[] 32
     $rng = [System.Security.Cryptography.RandomNumberGenerator]::Create()
@@ -103,51 +202,127 @@ function New-RandomHexToken {
     return ([BitConverter]::ToString($bytes) -replace "-", "").ToLowerInvariant()
 }
 
-# Single-instance guard so rapid multi-interface USB PnP events never double-launch
+function Get-PhysicalUsbAdbDevices([string]$AdbExe, [string]$FilterSerial) {
+    $res = Invoke-ProcessCapture -FilePath $AdbExe -Arguments @("devices") -TimeoutMs 8000
+    $online = @()
+    $pending = @()
+    $unauthorized = @()
+    if ($res.ExitCode -ne 0) {
+        return [PSCustomObject]@{
+            ExitCode     = $res.ExitCode
+            Online       = $online
+            Pending      = $pending
+            Unauthorized = $unauthorized
+            Raw          = ($res.StdOut + " " + $res.StdErr).Trim()
+        }
+    }
+
+    foreach ($line in ($res.StdOut -split "`r?`n")) {
+        $trimmed = $line.Trim()
+        if ($trimmed -match '^(\S+)\s+(\S+)$') {
+            $id = $Matches[1]
+            $state = $Matches[2]
+            if ($id -eq "List" -or $id -match ':\d+$') {
+                continue
+            }
+            if (-not [string]::IsNullOrWhiteSpace($FilterSerial) -and $id -ne $FilterSerial) {
+                continue
+            }
+            switch ($state) {
+                "device"       { $online += $id }
+                "unauthorized" { $unauthorized += $id }
+                default        { $pending += "${id}:${state}" }
+            }
+        }
+    }
+
+    return [PSCustomObject]@{
+        ExitCode     = 0
+        Online       = $online
+        Pending      = $pending
+        Unauthorized = $unauthorized
+        Raw          = ""
+    }
+}
+
+# Serialize concurrent triggers (e.g. fast USB plug-in -> rndis,adb switch) instead of dropping the second event
 $mutexName = "Local\HushUsbAutoRecoverMutex"
 $createdNew = $false
 $mutex = New-Object System.Threading.Mutex($false, $mutexName, [ref]$createdNew)
 $acquired = $false
+$adb = $null
+$adbWasUsed = $false
+
 try {
     try {
-        $acquired = $mutex.WaitOne(0)
+        $acquired = $mutex.WaitOne(15000)
     } catch [System.Threading.AbandonedMutexException] {
         $acquired = $true
     }
     if (-not $acquired) {
+        Write-HushLog "skip: timed out waiting for mutex"
         exit 0
     }
 
-    $adb = Resolve-AdbPath $AdbPath
-    if (-not $adb) {
-        Write-Warning "adb.exe not found; pass -AdbPath or set ANDROID_HOME."
-        exit 1
+    $pnpSig = $null
+    if (-not $SkipPnpPrecheck) {
+        $pnpSig = Get-ConnectedUsbAdbSignature
+        if ($null -eq $pnpSig) {
+            Write-HushLog "skip: no connected USB ADB interface (Class_ff&SubClass_42&Prot_01)"
+            exit 0
+        }
+        if (-not $Force -and (Test-RecentDuplicateCheck -Signature $pnpSig -WindowSec 8)) {
+            Write-HushLog "skip: duplicate trigger within 8s for same interface ($pnpSig)"
+            exit 0
+        }
     }
 
     if ($DelayMs -gt 0) {
         Start-Sleep -Milliseconds $DelayMs
     }
 
-    $devRes = Invoke-ProcessCapture -FilePath $adb -Arguments @("devices") -TimeoutMs 8000
-    if ($devRes.ExitCode -ne 0) {
-        exit 0
+    $adb = Resolve-AdbPath $AdbPath
+    if (-not $adb) {
+        Write-HushLog "error: adb.exe not found"
+        Write-Warning "adb.exe not found; pass -AdbPath or set ANDROID_HOME."
+        exit 1
     }
 
     $targets = @()
-    foreach ($line in ($devRes.StdOut -split "`r?`n")) {
-        $trimmed = $line.Trim()
-        if ($trimmed -match '^(\S+)\s+device$') {
-            $id = $Matches[1]
-            # Only act on physical USB devices (skip wireless ip:port endpoints)
-            if ($id -notmatch ':\d+$') {
-                if ([string]::IsNullOrWhiteSpace($Serial) -or $id -eq $Serial) {
-                    $targets += $id
-                }
-            }
+    $deadline = (Get-Date).AddMilliseconds([Math]::Max(0, $MaxWaitAdbMs))
+    $lastStateNote = "none"
+
+    while ($true) {
+        $adbWasUsed = $true
+        $scan = Get-PhysicalUsbAdbDevices -AdbExe $adb -FilterSerial $Serial
+        if ($scan.Online.Count -gt 0) {
+            $targets = $scan.Online
+            break
         }
+        if ($scan.Unauthorized.Count -gt 0) {
+            $lastStateNote = "unauthorized=(" + ($scan.Unauthorized -join ",") + ")"
+            break
+        }
+        if ($scan.Pending.Count -gt 0) {
+            $lastStateNote = "pending=(" + ($scan.Pending -join ",") + ")"
+        } elseif ($scan.ExitCode -ne 0) {
+            $lastStateNote = "adb-exit=$($scan.ExitCode)"
+        } else {
+            $lastStateNote = "no-usb-adb-device"
+        }
+
+        if ((Get-Date) -ge $deadline) {
+            break
+        }
+        if (-not $SkipPnpPrecheck -and -not (Test-ConnectedUsbAdbDevice)) {
+            $lastStateNote = "disconnected-while-waiting"
+            break
+        }
+        Start-Sleep -Milliseconds 1000
     }
 
     if ($targets.Count -eq 0) {
+        Write-HushLog "skip: no online physical USB ADB target ($lastStateNote)"
         exit 0
     }
 
@@ -189,28 +364,48 @@ try {
         $shPayload = ($shLines -join "`n") + "`n"
 
         $launchRes = Invoke-ProcessCapture -FilePath $adb -Arguments @("-s", $dev, "shell", "sh", "-s") -StdInText $shPayload -TimeoutMs 15000
-        if ($launchRes.StdOut -match 'HUSH_NOT_INSTALLED' -or $launchRes.StdOut -match 'HUSH_ALREADY_RUNNING') {
+        if ($launchRes.StdOut -match 'HUSH_NOT_INSTALLED') {
+            Write-HushLog "dev=${dev}: hush not installed"
+            continue
+        }
+        if ($launchRes.StdOut -match 'HUSH_ALREADY_RUNNING') {
+            Save-CheckStamp $pnpSig
+            Write-HushLog "dev=${dev}: daemon already running"
             continue
         }
         if ($launchRes.StdOut -match 'HUSH_DAEMON_READY:(\d+)') {
             $port = [int]$Matches[1]
             if ($port -ge 1024 -and $port -le 65535) {
-                [void](Invoke-ProcessCapture -FilePath $adb -Arguments @(
+                # 0x10000020 = FLAG_RECEIVER_FOREGROUND | FLAG_INCLUDE_STOPPED_PACKAGES
+                $bcRes = Invoke-ProcessCapture -FilePath $adb -Arguments @(
                     "-s", $dev, "shell", "am", "broadcast",
+                    "-f", "0x10000020",
                     "-n", "$pkg/.HushUsbAttachReceiver",
                     "-a", "$pkg.ACTION_ATTACH_DAEMON",
                     "--ei", "port", "$port",
                     "--es", "token", $token,
                     "--ez", "force", $forceFlag
-                ) -TimeoutMs 10000)
+                ) -TimeoutMs 10000
+                $bcOut = ($bcRes.StdOut -replace '\r?\n', ' ').Trim()
+                if ($bcOut.Length -gt 120) { $bcOut = $bcOut.Substring(0, 120) }
+                Save-CheckStamp $pnpSig
+                Write-HushLog "dev=${dev}: launched port=${port} force=${forceFlag} broadcastExit=$($bcRes.ExitCode) out='$bcOut'"
             }
+        } else {
+            $errSnippet = (($launchRes.StdOut + " " + $launchRes.StdErr) -replace '\r?\n', ' ').Trim()
+            if ($errSnippet.Length -gt 180) { $errSnippet = $errSnippet.Substring(0, 180) }
+            Write-HushLog "dev=${dev}: launch failed exit=$($launchRes.ExitCode) out='$errSnippet'"
         }
     }
-
-    if ($StopAdbServerAfter) {
-        [void](Invoke-ProcessCapture -FilePath $adb -Arguments @("kill-server") -TimeoutMs 5000)
-    }
+} catch {
+    Write-HushLog "error: $($_.Exception.Message)"
+    throw
 } finally {
+    if ($StopAdbServerAfter -and $adbWasUsed -and $adb) {
+        try {
+            [void](Invoke-ProcessCapture -FilePath $adb -Arguments @("kill-server") -TimeoutMs 5000)
+        } catch {}
+    }
     if ($acquired) {
         try { $mutex.ReleaseMutex() } catch {}
     }

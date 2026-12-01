@@ -52,6 +52,7 @@ sealed interface GroupEditorTarget {
         val existing: CustomAppGroup? = null,
         val preselectedAppKeys: Set<String> = emptySet(),
     ) : GroupEditorTarget
+    data class BootBaseline(val currentKeys: Set<String>) : GroupEditorTarget
 }
 
 data class MemorySamplePoint(

@@ -2,36 +2,39 @@
 
 ## 原理（0 MB 常驻内存）
 
-当手机在纯 5G 流量下插线开启/切换 **USB 网络共享（`rndis,adb`）** 时，Android 会先将 `sys.usb.config` 置为 `none`，系统 `init` 随之执行 `stop adbd` 并清理整个 `adbd` cgroup（导致运行于其中的 `hush_daemon` 退出）。
+当手机在纯 5G 流量下插线开启/切换 **USB 网络共享（`rndis,adb`）** 或重启时，Android 会重启 `adbd` 并清理整个 `adbd` cgroup（导致运行于其中的 `hush_daemon` 退出）。
 
 本工具**不常驻后台、不轮询检测、空闲时内存占用 0 MB**：
-1. 通过 Windows 原生「计划任务事件触发器」订阅 `Microsoft-Windows-Kernel-PnP/Configuration` 的 **Event ID `410`**，且 XPath 仅精确匹配 Android ADB / `WINUSB` 设备启动事件。
-2. 仅当手机插上 USB 或切换 `rndis,adb` 重新枚举 ADB 接口时，Windows 瞬时无黑框拉起 `hush-usb-recover.ps1`：
-   - 若 `hush_daemon` 已在运行，直接跳过并退出；
-   - 若已退出，自动生成 256-bit 随机令牌、无 PTY 脱离启动 `hush_daemon`，并通过受 `android.permission.DUMP` 权限保护的显式广播 `com.aileboeth.hush.ACTION_ATTACH_DAEMON` 让 Hush 静默接管；
-   - 全程约 1～2 秒，执行完毕立刻退出，内存归零。
+1. **标准用户零权限方案**（默认）：通过 Windows 计划任务单个 `<EventTrigger>` 订阅统一 5 路系统事件（覆盖 USB 网络共享 `Wcmsvc 1009`、MTP `WPD 1000`、虚拟光驱 `Kernel-Cache 101`、USB 复合模式切换 `Kernel-PnP 1010`、首次装驱动 `Kernel-PnP 410`）。
+2. **全模式覆盖方案（推荐，`-EnableWmiTrigger`）**：在计划任务基础上额外注册一条原生 **WMI 永久事件订阅**（`root\subscription` 下的 `Win32_DeviceChangeEvent`，挂载于系统原本就在运行的 `Winmgmt` 服务内，**0 额外进程、几乎 0 KB 内存**），连重启后只暴露纯 WinUSB 的 `PID_6001`（无 MTP/无光驱/无 RNDIS）也能 100% 自动触发。
+3. 触发后无黑框运行 `hush-usb-recover.ps1`：
+   - 先在 ~75 ms 内用 `pnputil` 校验当前是否连接了通用 USB ADB 接口（`Class_ff&SubClass_42&Prot_01`），非 Android 设备事件**立即退出且不启动 `adb.exe`**；同接口 8 秒内重复事件自动去重（切换 `rndis,adb` 换 PID 时不去重）；
+   - 检测到物理 USB ADB 设备后，等待 `adbd` 就绪并检查 `hush_daemon`：已在运行则跳过；已退出则生成 256-bit 随机令牌、无 PTY 脱离拉起 `hush_daemon`，并通过受 `android.permission.DUMP` 权限保护的显式前台广播 `com.aileboeth.hush.ACTION_ATTACH_DAEMON` 让 Hush 静默接管；
+   - 若指定 `-StopAdbServerAfter`，无论本次是否需要拉起，退出前都会在 `finally` 中结束 `adb.exe`，确保 0 驻留。
 
 ## 使用方法
 
-### 1. 注册 Windows 事件触发器（推荐指定主力机序列号）
+### 1. 注册 Windows 自动触发（推荐管理员模式加 `-EnableWmiTrigger`）
 
 ```powershell
-# 通用注册（仅对已安装 Hush 的 USB 设备生效）
-powershell -ExecutionPolicy Bypass -File .\tools\install-usb-trigger.ps1
+# 推荐（以管理员身份运行 PowerShell，一次注册永久生效，连纯 ADB PID_6001 重启也 100% 触发）
+powershell -ExecutionPolicy Bypass -File .\tools\install-usb-trigger.ps1 -EnableWmiTrigger -StopAdbServerAfter
 
-# 推荐：仅绑定指定主力机，并在拉起后顺手结束 adb.exe 进程（连 adb 也不驻留）
-powershell -ExecutionPolicy Bypass -File .\tools\install-usb-trigger.ps1 -Serial <你的设备序列号> -StopAdbServerAfter
+# 免管理员方案（覆盖 MTP / USB 网络共享 rndis,adb / 首次插线）
+powershell -ExecutionPolicy Bypass -File .\tools\install-usb-trigger.ps1 -StopAdbServerAfter
 ```
 
-### 2. 手动执行一次测试
+### 2. 手动执行一次测试与查看日志
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File .\tools\hush-usb-recover.ps1 -DelayMs 0
+Get-Content "$env:LOCALAPPDATA\Hush\usb-recover.log" -Tail 20
 ```
 
-### 3. 一键卸载计划任务
+### 3. 一键卸载
 
 ```powershell
+# 若装过 -EnableWmiTrigger，请以管理员身份运行以一并清除 WMI 订阅
 powershell -ExecutionPolicy Bypass -File .\tools\install-usb-trigger.ps1 -Uninstall
 ```
 

@@ -104,9 +104,16 @@ interface SystemBridge {
     /**
      * Push-safe soft trim for messaging apps (`SOFT_TRIM` tier).
      * Sends `trim-memory COMPLETE` strictly to non-push processes (`:push`/`:msf` skipped).
-     * NEVER calls `force-stop` and NEVER calls package-wide `am kill` that could kill `:push`.
+     * When [allowBackgroundKill] is true AND [userId] == 0 (primary user with OEM push channel),
+     * also invokes `am kill --user 0 <pkg>` (which NEVER sets `FLAG_STOPPED` and preserves
+     * OEM push wake-up on Android 15/16). Clone/dual-space profiles (`userId > 0`) strictly
+     * NEVER invoke `am kill` because OEM push daemons only run in user 0.
      */
-    fun softTrim(packageName: String, userId: Int = 0): Boolean
+    fun softTrim(
+        packageName: String,
+        userId: Int = 0,
+        allowBackgroundKill: Boolean = false,
+    ): Boolean
 
     /**
      * Flushes remaining cached background processes via `am kill-all` (similar to system Recents "×").

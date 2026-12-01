@@ -42,10 +42,14 @@ object HushProtocol {
         "minAvailableRamMb" to p.minAvailableRamMb,
         "pollIntervalSeconds" to p.pollIntervalSeconds,
         "softTrimIncludeDualSpace" to p.softTrimIncludeDualSpace,
+        "softTrimAllowBackgroundKill" to p.softTrimAllowBackgroundKill,
         "autoStopSecondaryUsers" to p.autoStopSecondaryUsers,
         "secondaryUserStopDelayMinutes" to p.secondaryUserStopDelayMinutes,
         "screenOffStopSecondaryUsers" to p.screenOffStopSecondaryUsers,
         "quickCleanIncludeUnset" to p.quickCleanIncludeUnset,
+        "baselineAutoCleanEnabled" to p.baselineAutoCleanEnabled,
+        "baselineAppKeys" to p.baselineAppKeys.filter { it.isNotBlank() }.distinct(),
+        "baselineCapturedAtMs" to p.baselineCapturedAtMs,
     )
 
     fun decodePolicy(m: Map<String, Any?>): PolicyConfig = PolicyConfig(
@@ -59,10 +63,17 @@ object HushProtocol {
         minAvailableRamMb = m.intVal("minAvailableRamMb", 1280).coerceIn(512, 8192),
         pollIntervalSeconds = m.intVal("pollIntervalSeconds", 30).coerceIn(10, 300),
         softTrimIncludeDualSpace = m.boolVal("softTrimIncludeDualSpace", false),
+        softTrimAllowBackgroundKill = m.boolVal("softTrimAllowBackgroundKill", true),
         autoStopSecondaryUsers = m.boolVal("autoStopSecondaryUsers", true),
         secondaryUserStopDelayMinutes = m.intVal("secondaryUserStopDelayMinutes", 1).coerceIn(0, 30),
         screenOffStopSecondaryUsers = m.boolVal("screenOffStopSecondaryUsers", true),
         quickCleanIncludeUnset = m.boolVal("quickCleanIncludeUnset", true),
+        baselineAutoCleanEnabled = m.boolVal("baselineAutoCleanEnabled", false),
+        baselineAppKeys = (m["baselineAppKeys"] as? List<*>)
+            ?.mapNotNull { (it as? String)?.trim()?.takeIf { s -> s.isNotEmpty() } }
+            ?.distinct()
+            .orEmpty(),
+        baselineCapturedAtMs = m.longVal("baselineCapturedAtMs", 0L).coerceAtLeast(0L),
     )
 
     fun encodeRestriction(r: AppRestriction): Map<String, Any?> = mapOf(

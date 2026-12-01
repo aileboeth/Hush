@@ -53,6 +53,9 @@ class PolicyEngine(
 
     private val eventLog = ArrayDeque<CleanupEvent>(MAX_LOG_ENTRIES)
     private val restrictionLedger = ConcurrentHashMap<AppTarget, AppRestriction>()
+    private var cachedUserPackages: Set<String> = emptySet()
+    private var cachedClonePackages: List<AppTarget> = emptyList()
+    private var cachedPackagesAtMs: Long = 0L
 
     init {
         initialConfig.appliedRestrictions.forEach { (rawKey, r) ->
@@ -63,6 +66,7 @@ class PolicyEngine(
     fun updateConfig(newConfig: AppConfigSnapshot) {
         synchronized(lock) {
             config = newConfig
+            cachedPackagesAtMs = 0L
             restrictionLedger.clear()
             newConfig.appliedRestrictions.forEach { (rawKey, r) ->
                 restrictionLedger[AppKey.decode(rawKey)] = r
@@ -135,15 +139,54 @@ class PolicyEngine(
         // Always evaluate secondary Android user auto-stop even when zero apps are tagged
         evaluateSecondaryUsers(snap.policy, currentUser, awake, now)
 
-        val effectiveGroups = resolveEffectiveGroupsWithClones(snap)
-
-        val managedEntries = effectiveGroups.filterValues {
-            it == AppGroup.FORCE_STOP || it == AppGroup.SOFT_TRIM
-        }
         val offSince = screenOffSinceMs
         val screenOffReady = !awake &&
             offSince != null &&
             (now - offSince) >= snap.policy.screenOffDelayMinutes * 60_000L
+
+        val baselineActive = snap.policy.baselineAutoCleanEnabled && snap.policy.baselineAppKeys.isNotEmpty()
+        val clonePackagesForTick: List<AppTarget>? = if (baselineActive) {
+            refreshPackageCacheIfNeeded(now, forceRefresh = screenOffReady)
+            cachedClonePackages
+        } else {
+            null
+        }
+        val effectiveGroups = resolveEffectiveGroupsWithClones(snap, clonePackagesForTick)
+
+        val managedEntries = LinkedHashMap<AppTarget, AppGroup>()
+        for ((target, group) in effectiveGroups) {
+            if (group == AppGroup.FORCE_STOP || group == AppGroup.SOFT_TRIM) {
+                managedEntries[target] = group
+            }
+        }
+
+        val baselineExtraTargets = HashSet<AppTarget>()
+        if (baselineActive) {
+            val baselineTargets = snap.policy.baselineAppKeys
+                .asSequence()
+                .filter { it.isNotBlank() }
+                .map { AppKey.decode(it) }
+                .toHashSet()
+            for (pkg in cachedUserPackages) {
+                if (pkg.isBlank() || '@' in pkg) continue
+                if (pkg == SafetyGuardrails.SELF_PACKAGE || SafetyGuardrails.isSystemProtected(pkg)) continue
+                val target = AppTarget(pkg, 0)
+                if (target !in effectiveGroups && target !in baselineTargets) {
+                    managedEntries[target] = AppGroup.FORCE_STOP
+                    baselineExtraTargets.add(target)
+                }
+            }
+            for (clone in cachedClonePackages) {
+                if (clone.packageName.isBlank()) continue
+                if (clone.packageName == SafetyGuardrails.SELF_PACKAGE || SafetyGuardrails.isSystemProtected(clone.packageName)) {
+                    continue
+                }
+                if (clone !in effectiveGroups && clone !in baselineTargets) {
+                    managedEntries[clone] = AppGroup.FORCE_STOP
+                    baselineExtraTargets.add(clone)
+                }
+            }
+        }
 
         if (managedEntries.isEmpty()) {
             if (screenOffReady) {
@@ -163,6 +206,19 @@ class PolicyEngine(
             targets = managedEntries.keys.toList(),
             includeRestrictions = false,
         )
+
+        // Lazy per-tick active-protection query: only hits shell when a non-baseline unclassified
+        // target is actually running and ready to be cleaned, keeping idle ticks zero-overhead.
+        var autoProtectedCache: Set<AppTarget>? = null
+        val isAutoProtectedBaselineTarget: (AppTarget) -> Boolean = { target ->
+            if (target !in baselineExtraTargets) {
+                false
+            } else {
+                val protectedSet = autoProtectedCache
+                    ?: bridge.getProtectedActiveTargets().also { autoProtectedCache = it }
+                target in protectedSet
+            }
+        }
 
         // 1. Screen-off batch cleanup (runs once after screenOffDelayMinutes, then enters deep sleep).
         //    Re-verifies live wakefulness right after sampling so waking the phone mid-tick never kills foreground apps.
@@ -193,6 +249,7 @@ class PolicyEngine(
                     policy = snap.policy,
                     now = now,
                     ignoreForeground = true,
+                    isAutoProtected = isAutoProtectedBaselineTarget,
                 )
             } else {
                 true
@@ -235,6 +292,10 @@ class PolicyEngine(
                 continue
             }
 
+            if (group == AppGroup.FORCE_STOP && isAutoProtectedBaselineTarget(target)) {
+                continue
+            }
+
             when (group) {
                 AppGroup.FORCE_STOP -> {
                     val outcome = executeForceStop(
@@ -248,15 +309,43 @@ class PolicyEngine(
                         evictedThisTick.add(target)
                     }
                 }
-                AppGroup.SOFT_TRIM -> executeSoftTrim(target, sample.totalPssKb, CleanupTrigger.BACKGROUND_TIMEOUT, now)
+                AppGroup.SOFT_TRIM -> executeSoftTrim(
+                    target = target,
+                    beforePssKb = sample.totalPssKb,
+                    trigger = CleanupTrigger.BACKGROUND_TIMEOUT,
+                    now = now,
+                    allowBackgroundKill = snap.policy.softTrimAllowBackgroundKill,
+                )
                 else -> Unit
             }
         }
 
         // 3. Memory pressure watchdog (respects minimum grace period & stops once RAM recovers)
         if (snap.policy.memoryPressureEnabled) {
-            evaluateMemoryPressure(managedEntries, batchSamples, evictedThisTick, activeAudio, snap.policy, now)
+            evaluateMemoryPressure(
+                targets = managedEntries,
+                samples = batchSamples,
+                alreadyEvicted = evictedThisTick,
+                activeAudio = activeAudio,
+                policy = snap.policy,
+                now = now,
+                baselineExtraTargets = baselineExtraTargets,
+                isAutoProtected = isAutoProtectedBaselineTarget,
+            )
         }
+    }
+
+    private fun refreshPackageCacheIfNeeded(now: Long, forceRefresh: Boolean) {
+        if (!forceRefresh &&
+            cachedPackagesAtMs > 0L &&
+            now >= cachedPackagesAtMs &&
+            (now - cachedPackagesAtMs) < PACKAGE_CACHE_TTL_MS
+        ) {
+            return
+        }
+        cachedUserPackages = bridge.listUserPackages()
+        cachedClonePackages = bridge.listClonePackages()
+        cachedPackagesAtMs = now
     }
 
     fun manualForceStop(packageName: String, userId: Int = 0): Result<Long> {
@@ -321,7 +410,11 @@ class PolicyEngine(
         }
         val target = AppTarget(packageName, userId)
         val before = bridge.samplePackage(packageName, userId = userId)
-        val ok = bridge.softTrim(packageName, userId = userId)
+        val ok = bridge.softTrim(
+            packageName = packageName,
+            userId = userId,
+            allowBackgroundKill = config.policy.softTrimAllowBackgroundKill,
+        )
         if (!ok) return Result.failure(IllegalStateException("为 $packageName 温和瘦身失败"))
         val after = bridge.samplePackage(packageName, userId = userId)
         val freed = (before.totalPssKb - after.totalPssKb).coerceAtLeast(0L)
@@ -339,6 +432,7 @@ class PolicyEngine(
         val unique = targets.distinct()
         if (unique.isEmpty()) return Result.success(BatchActionResult())
         val batchSamples = bridge.sampleTargetsBatch(unique, includeRestrictions = false)
+        val allowBgKill = config.policy.softTrimAllowBackgroundKill
         var affected = 0
         var skipped = 0
         var freedTotal = 0L
@@ -350,7 +444,7 @@ class PolicyEngine(
             }
             val before = batchSamples[target]
             if (before == null || !before.running) continue
-            if (bridge.softTrim(target.packageName, userId = target.userId)) {
+            if (bridge.softTrim(target.packageName, userId = target.userId, allowBackgroundKill = allowBgKill)) {
                 lastSoftTrimMs[target] = now
                 val after = bridge.samplePackage(target.packageName, userId = target.userId)
                 val freed = (before.totalPssKb - after.totalPssKb).coerceAtLeast(0L)
@@ -391,9 +485,11 @@ class PolicyEngine(
         if (initialLive.isAwake && initialFgs.isNotEmpty()) {
             recordObservedForeground(initialFgs, now)
         }
-        val memBeforeApps = if (policy.quickCleanIncludeUnset) bridge.readMemoryOverview() else null
+        val baselineActive = policy.baselineAutoCleanEnabled && policy.baselineAppKeys.isNotEmpty()
+        val includeUnset = policy.quickCleanIncludeUnset || baselineActive
+        val memBeforeApps = if (includeUnset) bridge.readMemoryOverview() else null
 
-        val clonePackages = if (policy.softTrimIncludeDualSpace || policy.quickCleanIncludeUnset) {
+        val clonePackages = if (policy.softTrimIncludeDualSpace || includeUnset) {
             bridge.listClonePackages()
         } else {
             emptyList()
@@ -409,14 +505,23 @@ class PolicyEngine(
         }
 
         var skippedAutoProtectedCount = 0
-        if (policy.quickCleanIncludeUnset) {
+        if (includeUnset) {
             val autoProtected = bridge.getProtectedActiveTargets()
+            val baselineTargets = if (baselineActive) {
+                policy.baselineAppKeys
+                    .asSequence()
+                    .filter { it.isNotBlank() }
+                    .map { AppKey.decode(it) }
+                    .toHashSet()
+            } else {
+                emptySet()
+            }
             for (pkg in bridge.listUserPackages()) {
                 if (pkg.isBlank() || '@' in pkg) continue
                 if (pkg == SafetyGuardrails.SELF_PACKAGE || SafetyGuardrails.isSystemProtected(pkg)) continue
                 val target = AppTarget(pkg, 0)
                 if (target !in effectiveGroups) {
-                    if (target in autoProtected) {
+                    if (target in baselineTargets || target in autoProtected) {
                         skippedAutoProtectedCount++
                         continue
                     }
@@ -429,7 +534,7 @@ class PolicyEngine(
                     continue
                 }
                 if (clone !in effectiveGroups) {
-                    if (clone in autoProtected) {
+                    if (clone in baselineTargets || clone in autoProtected) {
                         skippedAutoProtectedCount++
                         continue
                     }
@@ -507,7 +612,12 @@ class PolicyEngine(
                         }
                     }
                     AppGroup.SOFT_TRIM -> {
-                        if (bridge.softTrim(target.packageName, userId = target.userId)) {
+                        if (bridge.softTrim(
+                                packageName = target.packageName,
+                                userId = target.userId,
+                                allowBackgroundKill = policy.softTrimAllowBackgroundKill,
+                            )
+                        ) {
                             lastSoftTrimMs[target] = now
                             val after = bridge.samplePackage(target.packageName, userId = target.userId)
                             val freed = (sample.totalPssKb - after.totalPssKb).coerceAtLeast(0L)
@@ -529,7 +639,7 @@ class PolicyEngine(
         }
 
         var freedKb = summedAppFreedKb
-        if (policy.quickCleanIncludeUnset && (forceStoppedCount > 0 || softTrimmedCount > 0)) {
+        if (includeUnset && (forceStoppedCount > 0 || softTrimmedCount > 0)) {
             val memAfterApps = bridge.readMemoryOverview()
             val deltaMemAvailableKb = if (memBeforeApps != null) {
                 (memAfterApps.memAvailableKb - memBeforeApps.memAvailableKb).coerceAtLeast(0L)
@@ -779,6 +889,7 @@ class PolicyEngine(
         policy: PolicyConfig,
         now: Long,
         ignoreForeground: Boolean,
+        isAutoProtected: (AppTarget) -> Boolean = { false },
     ): Boolean {
         for ((target, group) in targets) {
             if (!ignoreForeground && isCurrentlyForeground(target)) continue
@@ -789,6 +900,7 @@ class PolicyEngine(
             }
             val sample = samples[target] ?: continue
             if (!sample.running) continue
+            if (group == AppGroup.FORCE_STOP && isAutoProtected(target)) continue
 
             when (group) {
                 AppGroup.FORCE_STOP -> {
@@ -817,7 +929,13 @@ class PolicyEngine(
                             return false
                         }
                     }
-                    executeSoftTrim(target, sample.totalPssKb, trigger, now)
+                    executeSoftTrim(
+                        target = target,
+                        beforePssKb = sample.totalPssKb,
+                        trigger = trigger,
+                        now = now,
+                        allowBackgroundKill = policy.softTrimAllowBackgroundKill,
+                    )
                 }
                 else -> Unit
             }
@@ -832,13 +950,16 @@ class PolicyEngine(
         activeAudio: Set<AppTarget>,
         policy: PolicyConfig,
         now: Long,
+        baselineExtraTargets: Set<AppTarget> = emptySet(),
+        isAutoProtected: (AppTarget) -> Boolean = { false },
     ) {
         val mem = bridge.readMemoryOverview()
         val minAvailKb = policy.minAvailableRamMb * 1024L
         var lowAvailableRam = mem.memAvailableKb > 0L && mem.memAvailableKb < minAvailKb
 
-        val runningForceStop = ArrayList<Pair<AppTarget, AppRuntimeSample>>()
+        val allRunningForceStop = ArrayList<Pair<AppTarget, AppRuntimeSample>>()
         var managedPssTotalKb = 0L
+        var hasRunningBaselineTarget = false
         for ((target, group) in targets) {
             if (group != AppGroup.FORCE_STOP) continue
             if (target in alreadyEvicted || isCurrentlyForeground(target)) continue
@@ -848,14 +969,37 @@ class PolicyEngine(
             if (!sample.running) continue
 
             managedPssTotalKb += sample.totalPssKb
-            val lastFg = lastForegroundMs[target] ?: now
-            if (now - lastFg >= MIN_PRESSURE_GRACE_MS) {
-                runningForceStop.add(target to sample)
+            if (target in baselineExtraTargets) {
+                hasRunningBaselineTarget = true
             }
+            allRunningForceStop.add(target to sample)
         }
 
         val budgetKb = policy.managedBudgetMb * 1024L
         if (!lowAvailableRam && managedPssTotalKb <= budgetKb) return
+
+        val runningForceStop = ArrayList<Pair<AppTarget, AppRuntimeSample>>(allRunningForceStop.size)
+        if (hasRunningBaselineTarget) {
+            managedPssTotalKb = 0L
+            for (pair in allRunningForceStop) {
+                val (target, sample) = pair
+                if (target in baselineExtraTargets && isAutoProtected(target)) continue
+                managedPssTotalKb += sample.totalPssKb
+                val lastFg = lastForegroundMs[target] ?: now
+                if (now - lastFg >= MIN_PRESSURE_GRACE_MS) {
+                    runningForceStop.add(pair)
+                }
+            }
+            if (!lowAvailableRam && managedPssTotalKb <= budgetKb) return
+        } else {
+            for (pair in allRunningForceStop) {
+                val (target, _) = pair
+                val lastFg = lastForegroundMs[target] ?: now
+                if (now - lastFg >= MIN_PRESSURE_GRACE_MS) {
+                    runningForceStop.add(pair)
+                }
+            }
+        }
 
         runningForceStop.sortBy { (target, _) -> lastForegroundMs[target] ?: 0L }
         var remainingKb = managedPssTotalKb
@@ -888,7 +1032,13 @@ class PolicyEngine(
                 if (now - lastTrim < cooldownMs) continue
                 val sample = samples[target] ?: continue
                 if (sample.running) {
-                    executeSoftTrim(target, sample.totalPssKb, CleanupTrigger.MEMORY_PRESSURE, now)
+                    executeSoftTrim(
+                        target = target,
+                        beforePssKb = sample.totalPssKb,
+                        trigger = CleanupTrigger.MEMORY_PRESSURE,
+                        now = now,
+                        allowBackgroundKill = policy.softTrimAllowBackgroundKill,
+                    )
                 }
             }
         }
@@ -1022,7 +1172,13 @@ class PolicyEngine(
         return ForceStopOutcome.SKIPPED
     }
 
-    private fun executeSoftTrim(target: AppTarget, beforePssKb: Long, trigger: CleanupTrigger, now: Long) {
+    private fun executeSoftTrim(
+        target: AppTarget,
+        beforePssKb: Long,
+        trigger: CleanupTrigger,
+        now: Long,
+        allowBackgroundKill: Boolean,
+    ) {
         if (trigger != CleanupTrigger.SCREEN_OFF) {
             val live = bridge.readLiveForegroundSnapshot()
             if (live.isAwake && live.foregroundTargets.isNotEmpty()) {
@@ -1036,7 +1192,7 @@ class PolicyEngine(
                 return
             }
         }
-        if (bridge.softTrim(target.packageName, userId = target.userId)) {
+        if (bridge.softTrim(target.packageName, userId = target.userId, allowBackgroundKill = allowBackgroundKill)) {
             lastSoftTrimMs[target] = now
             val after = bridge.samplePackage(target.packageName, userId = target.userId)
             val freed = (beforePssKb - after.totalPssKb).coerceAtLeast(0L)
@@ -1117,6 +1273,7 @@ class PolicyEngine(
     companion object {
         const val MAX_LOG_ENTRIES = 200
         const val MIN_PRESSURE_GRACE_MS = 60_000L
+        const val PACKAGE_CACHE_TTL_MS = 45_000L
         const val MAX_CLEANED_LABELS = 12
     }
 }

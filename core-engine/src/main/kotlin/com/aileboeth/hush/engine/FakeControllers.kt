@@ -383,11 +383,15 @@ class FakeGuardController : GuardController {
         var freedKb = 0L
         val cleanedEntries = ArrayList<Pair<String, Long>>()
 
+        val baselineActive = policy.baselineAutoCleanEnabled && policy.baselineAppKeys.isNotEmpty()
+        val baselineKeys = if (baselineActive) policy.baselineAppKeys.toHashSet() else emptySet()
+        val includeUnset = policy.quickCleanIncludeUnset || baselineActive
+
         for (app in snapshotApps) {
             if (!app.running) continue
             if (app.packageName == SafetyGuardrails.SELF_PACKAGE || SafetyGuardrails.isSystemProtected(app.packageName)) continue
             val group = effectiveGroups[AppTarget(app.packageName, app.userId)]
-                ?: if (policy.quickCleanIncludeUnset) AppGroup.FORCE_STOP else continue
+                ?: if (includeUnset && app.appKey !in baselineKeys) AppGroup.FORCE_STOP else continue
             if (group != AppGroup.FORCE_STOP && group != AppGroup.SOFT_TRIM) continue
 
             if (policy.exemptActiveAudio && app.isPlayingAudio) {

@@ -66,11 +66,13 @@ fun GroupEditorSheetContent(
     onSaveBuiltInMembers: (AppGroup, Set<String>) -> Unit,
     onSaveCustomGroup: (CustomAppGroup) -> Unit,
     onDeleteCustomGroup: (CustomAppGroup) -> Unit,
+    onSaveBootBaselineMembers: (Set<String>) -> Unit = {},
     modifier: Modifier = Modifier,
 ) {
     val c = HushTheme.colors
     val existingCustom = (target as? GroupEditorTarget.Custom)?.existing
     val isCustom = target is GroupEditorTarget.Custom
+    val isBootBaseline = target is GroupEditorTarget.BootBaseline
 
     var groupName by remember(target) { mutableStateOf(existingCustom?.name.orEmpty()) }
     var groupAction by remember(target) {
@@ -78,6 +80,7 @@ fun GroupEditorSheetContent(
             when (target) {
                 is GroupEditorTarget.BuiltInTier -> target.tier
                 is GroupEditorTarget.Custom -> existingCustom?.action ?: AppGroup.FORCE_STOP
+                is GroupEditorTarget.BootBaseline -> AppGroup.PROTECTED
             },
         )
     }
@@ -89,6 +92,7 @@ fun GroupEditorSheetContent(
                     .mapTo(LinkedHashSet()) { it.appKey }
                     .toSet()
                 is GroupEditorTarget.Custom -> existingCustom?.appKeys?.toSet() ?: target.preselectedAppKeys
+                is GroupEditorTarget.BootBaseline -> target.currentKeys
             },
         )
     }
@@ -104,6 +108,7 @@ fun GroupEditorSheetContent(
             AppGroup.UNSET -> "管理成员"
         }
         is GroupEditorTarget.Custom -> if (existingCustom == null) "新建应用分组" else "编辑「${existingCustom.name}」"
+        is GroupEditorTarget.BootBaseline -> "开机基线白名单"
     }
 
     val filteredApps = remember(allApps, searchQuery, onlySelected, selectedKeys) {
@@ -149,7 +154,11 @@ fun GroupEditorSheetContent(
                     overflow = TextOverflow.Ellipsis,
                 )
                 Text(
-                    text = "已选 ${selectedKeys.size} 个应用 · 支持勾选双开应用",
+                    text = if (isBootBaseline) {
+                        "已保留 ${selectedKeys.size} 个常驻应用 · 名单外未分类后台将自动回收"
+                    } else {
+                        "已选 ${selectedKeys.size} 个应用 · 支持勾选双开应用"
+                    },
                     style = HushType.micro,
                     color = c.textSecondary,
                 )
@@ -369,7 +378,7 @@ fun GroupEditorSheetContent(
                 key = { it.appKey },
             ) { app ->
                 val checked = app.appKey in selectedKeys
-                val disabled = app.isSystemProtected && groupAction == AppGroup.FORCE_STOP
+                val disabled = app.isSystemProtected && (groupAction == AppGroup.FORCE_STOP || isBootBaseline)
                 GroupMemberChecklistRow(
                     app = app,
                     checked = checked,
@@ -396,10 +405,13 @@ fun GroupEditorSheetContent(
                 .padding(top = 12.dp, bottom = 14.dp),
         ) {
             ApplePillButton(
-                text = if (isCustom) {
-                    if (existingCustom == null) "创建分组（${selectedKeys.size} 个应用）" else "保存分组（${selectedKeys.size} 个应用）"
-                } else {
-                    "保存成员（已选 ${selectedKeys.size} 个）"
+                text = when (target) {
+                    is GroupEditorTarget.Custom ->
+                        if (existingCustom == null) "创建分组（${selectedKeys.size} 个应用）" else "保存分组（${selectedKeys.size} 个应用）"
+                    is GroupEditorTarget.BootBaseline ->
+                        "保存基线名单（${selectedKeys.size} 个应用）"
+                    is GroupEditorTarget.BuiltInTier ->
+                        "保存成员（已选 ${selectedKeys.size} 个）"
                 },
                 enabled = canSave,
                 height = 48.dp,
@@ -418,6 +430,7 @@ fun GroupEditorSheetContent(
                                 ),
                             )
                         }
+                        is GroupEditorTarget.BootBaseline -> onSaveBootBaselineMembers(selectedKeys)
                     }
                 },
             )

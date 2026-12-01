@@ -46,6 +46,10 @@ class ContractTests {
                 minAvailableRamMb = 2048,
                 pollIntervalSeconds = 20,
                 softTrimIncludeDualSpace = false,
+                softTrimAllowBackgroundKill = false,
+                baselineAutoCleanEnabled = true,
+                baselineAppKeys = listOf("com.tencent.mm", "com.tencent.mm@999", "com.hihonor.health"),
+                baselineCapturedAtMs = 1_764_500_000_000L,
             ),
             appliedRestrictions = mapOf(
                 "com.example.video" to AppRestriction(
@@ -58,6 +62,13 @@ class ContractTests {
         val json = MiniJson.stringify(HushProtocol.encodeConfigSnapshot(snapshot))
         val decoded = HushProtocol.decodeConfigSnapshot(MiniJson.parseObject(json))
         assertEquals(snapshot, decoded)
+
+        // Legacy payload missing v0.2.9 fields must decode cleanly with safe defaults
+        val legacyPolicy = HushProtocol.decodePolicy(mapOf("enabled" to true))
+        assertTrue(legacyPolicy.softTrimAllowBackgroundKill)
+        assertFalse(legacyPolicy.baselineAutoCleanEnabled)
+        assertTrue(legacyPolicy.baselineAppKeys.isEmpty())
+        assertEquals(0L, legacyPolicy.baselineCapturedAtMs)
     }
 
     @Test

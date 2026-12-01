@@ -39,11 +39,13 @@ class PolicyEngineTest {
         val runningPss = LinkedHashMap<String, Long>()
         val forceStopped = ArrayList<String>()
         val softTrimmed = ArrayList<String>()
+        val softTrimCalls = ArrayList<Pair<String, Boolean>>()
         val restrictions = LinkedHashMap<String, AppRestriction>()
         var activeUserId: Int = 0
         val secondaryUsers = ArrayList<SecondaryUserInfo>()
         val stoppedUsers = ArrayList<Int>()
         var sampleCalls: Int = 0
+        var protectedActiveQueries: Int = 0
         var killAllCalls: Int = 0
         var killAllExtraFreedKb: Long = 0L
         var liveRawAvailable: Boolean = true
@@ -68,7 +70,10 @@ class PolicyEngineTest {
             )
         override fun getActiveAudioPackages(): Set<String> = activeAudio
         override fun getActiveAudioTargets(): Set<AppTarget> = audioTargetsOverride ?: super.getActiveAudioTargets()
-        override fun getProtectedActiveTargets(): Set<AppTarget> = protectedActive
+        override fun getProtectedActiveTargets(): Set<AppTarget> {
+            protectedActiveQueries++
+            return protectedActive
+        }
         override fun listUserPackages(): Set<String> = runningPss.keys.filter { '@' !in it }.toSet()
         override fun listClonePackages(): List<AppTarget> = clonePackages
 
@@ -107,9 +112,10 @@ class PolicyEngineTest {
             return true
         }
 
-        override fun softTrim(packageName: String, userId: Int): Boolean {
+        override fun softTrim(packageName: String, userId: Int, allowBackgroundKill: Boolean): Boolean {
             val key = AppKey.encode(packageName, userId)
             softTrimmed.add(key)
+            softTrimCalls.add(key to allowBackgroundKill)
             val before = runningPss[key] ?: 0L
             runningPss[key] = (before * 60) / 100 // simulate 40% cache shed while staying alive
             return true
@@ -988,5 +994,178 @@ class PolicyEngineTest {
         bridge.onBeforeSampleBatch = null
         assertEquals(0, manualRes.forceStoppedCount)
         assertTrue(bridge.runningPss.containsKey(douyin))
+    }
+
+    @Test
+    fun bootBaselineAutoCleansNonBaselineUnsetAppsWhileProtectingBaselineAndActiveServices() {
+        val bridge = FakeBridge()
+        bridge.fgPkg = "com.example.temp_fg"
+        bridge.runningPss["com.example.temp_fg"] = 450_000L
+        bridge.runningPss["com.tencent.mm"] = 500_000L
+        bridge.runningPss["com.tencent.mm@999"] = 350_000L
+        bridge.runningPss["com.hihonor.health"] = 180_000L
+        bridge.runningPss["com.example.vault"] = 150_000L
+        bridge.runningPss["com.example.temp_shop"] = 700_000L
+        bridge.runningPss["com.example.temp_clone@999"] = 320_000L
+        bridge.runningPss["com.mcp.server.violet"] = 240_000L
+        bridge.runningPss["com.example.temp_music"] = 260_000L
+        bridge.activeAudio = setOf("com.example.temp_music")
+        bridge.protectedActive = setOf(AppTarget("com.mcp.server.violet", 0))
+        bridge.clonePackages = listOf(
+            AppTarget("com.tencent.mm", 999),
+            AppTarget("com.example.temp_clone", 999),
+        )
+
+        val engine = PolicyEngine(
+            bridge = bridge,
+            initialConfig = AppConfigSnapshot(
+                appGroups = mapOf(
+                    "com.tencent.mm" to AppGroup.SOFT_TRIM,
+                    "com.example.vault" to AppGroup.PROTECTED,
+                ),
+                policy = PolicyConfig(
+                    enabled = true,
+                    backgroundTimeoutMinutes = 3,
+                    exemptActiveAudio = true,
+                    memoryPressureEnabled = false,
+                    softTrimIncludeDualSpace = false,
+                    softTrimAllowBackgroundKill = true,
+                    baselineAutoCleanEnabled = true,
+                    baselineAppKeys = listOf("com.tencent.mm", "com.tencent.mm@999", "com.hihonor.health"),
+                    baselineCapturedAtMs = 1_700_000_000_000L,
+                ),
+            ),
+        )
+
+        // First tick records baseline timestamps for already-running background apps;
+        // lazy getProtectedActiveTargets() MUST NOT be called when nothing is ready to be evicted!
+        engine.tick()
+        assertTrue(bridge.forceStopped.isEmpty())
+        assertEquals(0, bridge.protectedActiveQueries)
+
+        // 1 minute later -> still under 3-minute timeout, zero evictions, zero autoProtected shell calls
+        bridge.timeMs += 60_000L
+        engine.tick()
+        assertTrue(bridge.forceStopped.isEmpty())
+        assertEquals(0, bridge.protectedActiveQueries)
+
+        // 4 minutes later -> non-baseline idle shop + clone killed; WeChat soft-trimmed with allowBackgroundKill=true;
+        // baseline apps (WeChat@999, Honor Health), PROTECTED vault, active FGS Violet, audio & live foreground all survive!
+        bridge.timeMs += 3 * 60_000L
+        engine.tick()
+        assertTrue(bridge.forceStopped.containsAll(listOf("com.example.temp_shop", "com.example.temp_clone@999")))
+        assertEquals(2, bridge.forceStopped.size)
+        assertEquals(listOf("com.tencent.mm" to true), bridge.softTrimCalls)
+        assertEquals(1, bridge.protectedActiveQueries) // cached once per tick!
+
+        assertTrue(bridge.runningPss.containsKey("com.tencent.mm"))
+        assertTrue(bridge.runningPss.containsKey("com.tencent.mm@999"))
+        assertTrue(bridge.runningPss.containsKey("com.hihonor.health"))
+        assertTrue(bridge.runningPss.containsKey("com.example.vault"))
+        assertTrue(bridge.runningPss.containsKey("com.mcp.server.violet"))
+        assertTrue(bridge.runningPss.containsKey("com.example.temp_music"))
+        assertTrue(bridge.runningPss.containsKey("com.example.temp_fg"))
+    }
+
+    @Test
+    fun bootBaselineScreenOffAndMemoryPressureCleanNonBaselineAppsSafely() {
+        val bridge = FakeBridge()
+        bridge.runningPss["com.hihonor.health"] = 200_000L
+        bridge.runningPss["com.mcp.server.violet"] = 600_000L
+        bridge.runningPss["com.example.temp_heavy"] = 800_000L
+        bridge.runningPss["com.example.temp_light"] = 300_000L
+        bridge.protectedActive = setOf(AppTarget("com.mcp.server.violet", 0))
+
+        val engine = PolicyEngine(
+            bridge = bridge,
+            initialConfig = AppConfigSnapshot(
+                policy = PolicyConfig(
+                    enabled = true,
+                    backgroundTimeoutMinutes = 30,
+                    screenOffCleanupEnabled = true,
+                    screenOffDelayMinutes = 2,
+                    memoryPressureEnabled = true,
+                    managedBudgetMb = 500, // 800MB + 300MB = 1100MB > 500MB budget
+                    baselineAutoCleanEnabled = true,
+                    baselineAppKeys = listOf("com.hihonor.health"),
+                ),
+            ),
+        )
+
+        // Move temp_heavy and temp_light to background in order so temp_heavy is LRU
+        bridge.fgPkg = "com.example.temp_heavy"
+        engine.tick()
+        bridge.timeMs += 10_000L
+        bridge.fgPkg = "com.example.temp_light"
+        engine.tick()
+        bridge.timeMs += 10_000L
+        bridge.fgPkg = "com.bbk.launcher2"
+        engine.tick()
+
+        // After 65s grace window -> memory pressure evicts LRU temp_heavy (800MB), dropping non-protected PSS to 300MB <= 500MB;
+        // protectedActive Violet (600MB) is excluded from budget math and never evicted; temp_light & baseline survive!
+        bridge.timeMs += 65_000L
+        engine.tick()
+        assertEquals(listOf("com.example.temp_heavy"), bridge.forceStopped)
+        assertTrue(bridge.runningPss.containsKey("com.example.temp_light"))
+        assertTrue(bridge.runningPss.containsKey("com.mcp.server.violet"))
+        assertTrue(bridge.runningPss.containsKey("com.hihonor.health"))
+
+        // Now turn screen off -> after 2 min delay, remaining non-baseline temp_light is cleaned while baseline & Violet survive
+        bridge.awake = false
+        engine.tick()
+        bridge.timeMs += 3 * 60_000L
+        engine.tick()
+        assertEquals(listOf("com.example.temp_heavy", "com.example.temp_light"), bridge.forceStopped)
+        assertTrue(bridge.runningPss.containsKey("com.mcp.server.violet"))
+        assertTrue(bridge.runningPss.containsKey("com.hihonor.health"))
+    }
+
+    @Test
+    fun manualRunRulesNowRespectsBootBaselineAndForwardsSoftTrimAllowBackgroundKill() {
+        val bridge = FakeBridge()
+        bridge.runningPss["com.tencent.mm"] = 600_000L
+        bridge.runningPss["com.tencent.mm@999"] = 450_000L
+        bridge.runningPss["com.hihonor.health"] = 200_000L
+        bridge.runningPss["com.example.temp_shop"] = 500_000L
+        bridge.clonePackages = listOf(AppTarget("com.tencent.mm", 999))
+
+        val engine = PolicyEngine(
+            bridge = bridge,
+            initialConfig = AppConfigSnapshot(
+                appGroups = mapOf("com.tencent.mm" to AppGroup.SOFT_TRIM),
+                policy = PolicyConfig(
+                    enabled = false,
+                    quickCleanIncludeUnset = true,
+                    softTrimAllowBackgroundKill = false,
+                    softTrimIncludeDualSpace = false,
+                    baselineAutoCleanEnabled = true,
+                    baselineAppKeys = listOf("com.tencent.mm@999", "com.hihonor.health"),
+                ),
+            ),
+        )
+
+        val res = engine.manualRunRulesNow().getOrThrow()
+        assertEquals(1, res.forceStoppedCount) // only temp_shop
+        assertEquals(1, res.softTrimmedCount) // only com.tencent.mm
+        assertEquals(listOf("com.example.temp_shop"), bridge.forceStopped)
+        assertEquals(listOf("com.tencent.mm" to false), bridge.softTrimCalls)
+        // Baseline apps (Honor Health + Clone WeChat) MUST stay untouched!
+        assertTrue(bridge.runningPss.containsKey("com.hihonor.health"))
+        assertTrue(bridge.runningPss.containsKey("com.tencent.mm@999"))
+
+        // Flip softTrimAllowBackgroundKill = true and verify manualSoftTrim & manualSoftTrimBatch forward true
+        engine.updateConfig(
+            engine.getConfig().copy(
+                policy = engine.getConfig().policy.copy(softTrimAllowBackgroundKill = true),
+            ),
+        )
+        bridge.softTrimCalls.clear()
+        assertTrue(engine.manualSoftTrim("com.tencent.mm", 0).isSuccess)
+        assertTrue(engine.manualSoftTrimBatch(listOf(AppTarget("com.tencent.mm", 999))).isSuccess)
+        assertEquals(
+            listOf("com.tencent.mm" to true, "com.tencent.mm@999" to true),
+            bridge.softTrimCalls,
+        )
     }
 }

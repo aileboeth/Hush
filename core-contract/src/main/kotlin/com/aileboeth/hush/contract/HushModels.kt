@@ -196,10 +196,14 @@ data class PolicyConfig(
     val minAvailableRamMb: Int = 1280,
     val pollIntervalSeconds: Int = 30,
     val softTrimIncludeDualSpace: Boolean = false,
+    val softTrimAllowBackgroundKill: Boolean = true,
     val autoStopSecondaryUsers: Boolean = true,
     val secondaryUserStopDelayMinutes: Int = 1,
     val screenOffStopSecondaryUsers: Boolean = true,
     val quickCleanIncludeUnset: Boolean = true,
+    val baselineAutoCleanEnabled: Boolean = false,
+    val baselineAppKeys: List<String> = emptyList(),
+    val baselineCapturedAtMs: Long = 0L,
 )
 
 data class CleanupEvent(

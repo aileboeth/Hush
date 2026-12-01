@@ -479,6 +479,12 @@ class HushStore(
         _uiState.update { it.copy(groupEditorTarget = GroupEditorTarget.Custom(group, preselectedAppKeys)) }
     }
 
+    fun openBootBaselineEditor() {
+        _uiState.update { cur ->
+            cur.copy(groupEditorTarget = GroupEditorTarget.BootBaseline(cur.policyConfig.baselineAppKeys.toSet()))
+        }
+    }
+
     fun closeGroupEditor() {
         _uiState.update { it.copy(groupEditorTarget = null) }
     }
@@ -889,6 +895,90 @@ class HushStore(
             guard.updatePolicy(config).onFailure { err ->
                 notify(err.message ?: "策略同步失败", isError = true)
             }
+        }
+    }
+
+    fun captureBootBaseline() {
+        if (_uiState.value.isGlobalActionBusy) return
+        if (_uiState.value.daemonStatus !is DaemonStatus.Running) {
+            notify("请先激活后台守护后再采集运行态", isError = true)
+            return
+        }
+        scope.launch {
+            _uiState.update { it.copy(isGlobalActionBusy = true) }
+            val refreshRes = guard.refreshSnapshot()
+            _uiState.update { it.copy(isGlobalActionBusy = false) }
+            if (refreshRes.isFailure) {
+                notify(refreshRes.exceptionOrNull()?.message ?: "刷新运行态失败，无法采集基线", isError = true)
+                return@launch
+            }
+            val apps = guard.managedApps.value.ifEmpty { _uiState.value.managedApps }
+            val capturedKeys = apps
+                .asSequence()
+                .filter { app ->
+                    (app.running || app.totalPssKb > 0L) &&
+                        !app.isSystemProtected &&
+                        app.packageName != com.aileboeth.hush.contract.SafetyGuardrails.SELF_PACKAGE &&
+                        app.group != AppGroup.FORCE_STOP
+                }
+                .map { it.appKey }
+                .distinct()
+                .toList()
+            if (capturedKeys.isEmpty()) {
+                notify("未检测到运行中的第三方应用，可手动勾选基线名单")
+                openBootBaselineEditor()
+                return@launch
+            }
+            val nextPolicy = _uiState.value.policyConfig.copy(
+                baselineAutoCleanEnabled = true,
+                baselineAppKeys = capturedKeys,
+                baselineCapturedAtMs = System.currentTimeMillis(),
+            )
+            _uiState.update { it.copy(policyConfig = nextPolicy) }
+            guard.updatePolicy(nextPolicy).fold(
+                onSuccess = {
+                    notify("已采集开机基线（共 ${capturedKeys.size} 个应用），基线外后台将自动回收")
+                },
+                onFailure = { err ->
+                    notify(err.message ?: "保存开机基线失败", isError = true)
+                },
+            )
+        }
+    }
+
+    fun saveBootBaselineMembers(selectedKeys: Set<String>) {
+        scope.launch {
+            val cleaned = selectedKeys
+                .asSequence()
+                .map { it.trim() }
+                .filter { it.isNotEmpty() }
+                .distinct()
+                .toList()
+            val cur = _uiState.value.policyConfig
+            val nextPolicy = cur.copy(
+                baselineAppKeys = cleaned,
+                baselineAutoCleanEnabled = if (cleaned.isEmpty()) false else cur.baselineAutoCleanEnabled,
+                baselineCapturedAtMs = if (cleaned.isEmpty()) {
+                    0L
+                } else if (cur.baselineCapturedAtMs > 0L) {
+                    cur.baselineCapturedAtMs
+                } else {
+                    System.currentTimeMillis()
+                },
+            )
+            _uiState.update { it.copy(policyConfig = nextPolicy, groupEditorTarget = null) }
+            guard.updatePolicy(nextPolicy).fold(
+                onSuccess = {
+                    if (cleaned.isEmpty()) {
+                        notify("已清空开机基线名单并暂停基线自动回收")
+                    } else {
+                        notify("已更新开机基线名单（共 ${cleaned.size} 个应用）")
+                    }
+                },
+                onFailure = { err ->
+                    notify(err.message ?: "保存开机基线失败", isError = true)
+                },
+            )
         }
     }
 

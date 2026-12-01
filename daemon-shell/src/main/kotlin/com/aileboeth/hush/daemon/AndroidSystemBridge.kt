@@ -344,13 +344,33 @@ class AndroidSystemBridge : SystemBridge {
     }
 
     private fun samplePackageMemOnly(packageName: String, userId: Int = 0): AppRuntimeSample {
+        // Fast path: check `ps` first (~30 ms) so already-stopped packages (e.g. right after `am kill`)
+        // never pay the multi-second `dumpsys meminfo -S -s` cost, and reuse the PID->user map.
+        val psOut = execCommand(listOf("ps", "-A", "-o", "USER,PID,NAME"), timeoutMs = 3_000)
+        val pidToUser = HashMap<Int, Int>()
+        var isRunningForUser = false
+        for (line in psOut.lineSequence()) {
+            val parts = line.trim().split(Regex("\\s+"))
+            if (parts.size < 3) continue
+            val uid = extractPsUserId(parts[0]) ?: continue
+            val pid = parts[1].toIntOrNull() ?: continue
+            pidToUser[pid] = uid
+            if (uid == userId) {
+                val proc = parts[2]
+                if (proc == packageName || proc.startsWith("$packageName:")) {
+                    isRunningForUser = true
+                }
+            }
+        }
+        if (pidToUser.isNotEmpty() && !isRunningForUser) {
+            return AppRuntimeSample(packageName = packageName, userId = userId, running = false)
+        }
         // IMPORTANT: AOSP `dumpsys meminfo` does NOT support `--user`, so it outputs blocks for
         // BOTH user 0 and clone users (e.g. user 999). Join each block's PID against `ps` to isolate [userId].
         val out = execCommand(
             listOf("dumpsys", "meminfo", "-S", "-s", "--package", packageName),
             timeoutMs = 8_000,
         )
-        val pidToUser = parsePsPidUsers(execCommand(listOf("ps", "-A", "-o", "USER,PID"), timeoutMs = 3_000))
         return parseMeminfoSummary(packageName, userId, out, pidToUserId = pidToUser)
     }
 
@@ -388,23 +408,71 @@ class AndroidSystemBridge : SystemBridge {
         return res.first == 0
     }
 
-    override fun softTrim(packageName: String, userId: Int): Boolean {
+    override fun softTrim(
+        packageName: String,
+        userId: Int,
+        allowBackgroundKill: Boolean,
+    ): Boolean {
         if (SafetyGuardrails.isSystemProtected(packageName)) return false
-        // Push-safe mode: send `trim-memory COMPLETE` ONLY to main & non-push sub-processes
-        // (such as `:appbrand*`, `:tools*`, `:sandboxed_process*`), strictly skipping `:push` / `:msf`.
-        // We intentionally do NOT call package-wide `am kill`, because `am kill` kills SERVICE_ADJ
-        // processes and could terminate WeChat/QQ's `:push` daemon.
-        val procs = listPackageProcesses(packageName, userId)
+        val initialProcs = listPackageProcesses(packageName, userId)
+        if (initialProcs.isEmpty()) return true
+
         var anyTrimmed = false
-        for (proc in procs) {
+
+        // 1. Primary-user (`userId == 0`) deep push-safe reclaim via `am kill --user 0`:
+        //    Empirically verified on Android 16 / OriginOS 6: NEVER sets `FLAG_STOPPED`,
+        //    sheds bloated UI/mini-program/WebView sub-processes while OEM push (`com.vivo.pushservice`
+        //    / `com.vivo.sps`) continues waking primary WeChat & QQ immediately on incoming messages.
+        //    Clone / dual-space profiles (`userId > 0`) MUST NEVER call `am kill` because OEM push
+        //    daemons only run in user 0 and clone messaging relies on its own live `:push` process.
+        if (allowBackgroundKill && userId == 0) {
+            val (killCode, killOut) = execCommandWithCode(
+                listOf("am", "kill", "--user", "0", packageName),
+                timeoutMs = 4_000,
+            )
+            if (killCode == 0) {
+                anyTrimmed = true
+                HushLog.i("Bridge", "Soft-trim am kill succeeded pkg=$packageName user=0")
+            } else {
+                val detail = killOut.lineSequence().firstOrNull { it.isNotBlank() }?.take(120) ?: ""
+                HushLog.w("Bridge", "Soft-trim am kill failed pkg=$packageName rc=$killCode out=$detail")
+            }
+        }
+
+        // 2. Push-safe `trim-memory COMPLETE` on remaining non-push processes (effective on Android 12–14;
+        //    on Android 15–16 AOSP rejects raising trim level from shell with IllegalArgumentException,
+        //    so bail out immediately on the first rejection to avoid redundant forks).
+        val procsToTrim = if (anyTrimmed) listPackageProcesses(packageName, userId) else initialProcs
+        var trimUnsupportedByOs = false
+        for (proc in procsToTrim) {
             if (isPushProcess(proc)) continue
-            val (code, _) = execCommandWithCode(
+            val (code, out) = execCommandWithCode(
                 listOf("am", "send-trim-memory", "--user", userId.toString(), proc, "COMPLETE"),
                 timeoutMs = 3_000,
             )
-            if (code == 0) anyTrimmed = true
+            if (code == 0) {
+                anyTrimmed = true
+            } else if (out.contains("higher trim level", ignoreCase = true) ||
+                out.contains("IllegalArgumentException", ignoreCase = true)
+            ) {
+                trimUnsupportedByOs = true
+                break
+            }
         }
-        return anyTrimmed || procs.isEmpty()
+
+        if (!anyTrimmed) {
+            if (userId > 0) {
+                HushLog.i(
+                    "Bridge",
+                    "Soft-trim skipped am kill on dual-space $packageName@$userId to preserve clone push",
+                )
+                return true
+            }
+            if (trimUnsupportedByOs || procsToTrim.all(::isPushProcess)) {
+                return true
+            }
+        }
+        return anyTrimmed
     }
 
     override fun killAllBackgroundProcesses(): Boolean {

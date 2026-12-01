@@ -14,8 +14,8 @@ android {
         applicationId = "com.aileboeth.hush"
         minSdk = 31
         targetSdk = 35
-        versionCode = 11
-        versionName = "0.2.8"
+        versionCode = 12
+        versionName = "0.2.9"
         buildConfigField("boolean", "USE_FAKE_GRAPH", useFakeGraph.toString())
     }
 

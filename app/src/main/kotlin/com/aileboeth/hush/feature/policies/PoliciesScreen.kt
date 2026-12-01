@@ -69,6 +69,9 @@ import com.aileboeth.hush.state.HushUiState
 import com.aileboeth.hush.update.AppUpdater
 import com.aileboeth.hush.update.UpdateState
 import com.aileboeth.hush.widget.HushWidgetUpdater
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 import kotlin.math.roundToInt
 
 /**
@@ -80,6 +83,8 @@ fun PoliciesScreen(
     uiState: HushUiState,
     onUpdatePolicy: (PolicyConfig, Boolean) -> Unit,
     onRunRulesNow: () -> Unit = {},
+    onCaptureBootBaseline: () -> Unit = {},
+    onOpenBootBaselineEditor: () -> Unit = {},
     onOpenActivitySheet: () -> Unit,
     onRestoreAllRestrictions: () -> Unit,
     onOpenActivation: () -> Unit,
@@ -160,10 +165,69 @@ fun PoliciesScreen(
             }
         }
 
+        // Section 1.5: Boot Baseline Auto-Cleanup
+        item(key = "boot_baseline") {
+            val baselineCount = policy.baselineAppKeys.size
+            val captureTrailing = when {
+                uiState.isGlobalActionBusy -> "采集中…"
+                policy.baselineCapturedAtMs > 0L -> formatBaselineCapturedTime(policy.baselineCapturedAtMs)
+                else -> "建议重启后点一次"
+            }
+            Column(
+                modifier = Modifier.staggeredCascade(1, stagger),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                SectionCaption("开机基线回归")
+                AppleGroupedCard {
+                    AppleSwitchRow(
+                        title = "自动清理基线外后台",
+                        subtitle = when {
+                            baselineCount == 0 -> "请先在刚重启且消息正常时采集一次开机基线"
+                            policy.baselineAutoCleanEnabled -> "基线外未分类应用切后台超时或息屏后自动强杀（自动豁免前台/音频/VPN/MCP）"
+                            else -> "已保存 $baselineCount 个基线应用，开启后将自动回收基线外后台"
+                        },
+                        checked = policy.baselineAutoCleanEnabled,
+                        onCheckedChange = { enabled ->
+                            if (enabled && baselineCount == 0) {
+                                if (isRunning) {
+                                    onCaptureBootBaseline()
+                                } else {
+                                    onNotice("请先激活守护后采集开机基线，或手动勾选基线名单")
+                                }
+                            } else {
+                                onUpdatePolicy(policy.copy(baselineAutoCleanEnabled = enabled), true)
+                            }
+                        },
+                    )
+                    AppleInsetDivider()
+                    AppleNavActionRow(
+                        title = if (baselineCount == 0) "采集当前运行态为开机基线" else "重新采集当前运行态为基线",
+                        trailing = captureTrailing,
+                        titleColor = c.blue,
+                        enabled = isRunning && !uiState.isGlobalActionBusy,
+                        showChevron = false,
+                        onClick = onCaptureBootBaseline,
+                    )
+                    AppleInsetDivider()
+                    AppleNavActionRow(
+                        title = "查看与调整基线名单",
+                        trailing = if (baselineCount == 0) "未配置" else "$baselineCount 个应用",
+                        onClick = onOpenBootBaselineEditor,
+                    )
+                }
+                Text(
+                    text = "重启解锁且微信/QQ消息正常后点一次「采集」，后续临时打开的未分类应用切后台超时或息屏后会自动退回开机轻快态，一键清理也会自动保留基线名单。",
+                    style = HushType.micro,
+                    color = c.textTertiary,
+                    modifier = Modifier.padding(horizontal = 12.dp),
+                )
+            }
+        }
+
         // Section 2: Timing & Exemptions
         item(key = "timing") {
             Column(
-                modifier = Modifier.staggeredCascade(1, stagger),
+                modifier = Modifier.staggeredCascade(2, stagger),
                 verticalArrangement = Arrangement.spacedBy(8.dp),
             ) {
                 SectionCaption("时机与豁免")
@@ -209,6 +273,13 @@ fun PoliciesScreen(
                     }
                     AppleInsetDivider()
                     AppleSwitchRow(
+                        title = "保消息深度瘦身（主空间）",
+                        subtitle = "Android 15/16 用 am kill 释放主空间微信/QQ缓存且不破系统推送；双开分身自动跳过保消息",
+                        checked = policy.softTrimAllowBackgroundKill,
+                        onCheckedChange = { onUpdatePolicy(policy.copy(softTrimAllowBackgroundKill = it), true) },
+                    )
+                    AppleInsetDivider()
+                    AppleSwitchRow(
                         title = "瘦身联动双开分身",
                         subtitle = "主应用设瘦身时自动联动其双开分身（也可在应用页单独配置）",
                         checked = policy.softTrimIncludeDualSpace,
@@ -221,7 +292,7 @@ fun PoliciesScreen(
         // Section 3: Memory Pressure Guardrails
         item(key = "pressure") {
             Column(
-                modifier = Modifier.staggeredCascade(2, stagger),
+                modifier = Modifier.staggeredCascade(3, stagger),
                 verticalArrangement = Arrangement.spacedBy(8.dp),
             ) {
                 SectionCaption("内存水位护航")
@@ -279,7 +350,7 @@ fun PoliciesScreen(
         // Section 3.5: Multi-User Secondary Space Auto-Stop
         item(key = "secondary_spaces") {
             Column(
-                modifier = Modifier.staggeredCascade(3, stagger),
+                modifier = Modifier.staggeredCascade(4, stagger),
                 verticalArrangement = Arrangement.spacedBy(8.dp),
             ) {
                 SectionCaption("多用户空间")
@@ -319,7 +390,7 @@ fun PoliciesScreen(
         // Section 4: Daemon & Safety Actions
         item(key = "daemon_ops") {
             Column(
-                modifier = Modifier.staggeredCascade(4, stagger),
+                modifier = Modifier.staggeredCascade(5, stagger),
                 verticalArrangement = Arrangement.spacedBy(8.dp),
             ) {
                 SectionCaption("守护与安全")
@@ -368,7 +439,7 @@ fun PoliciesScreen(
         item(key = "widget_shortcuts") {
             val pinFallbackHint = "请在桌面双指捏合 → 添加组件 → 找到 Hush 添加"
             Column(
-                modifier = Modifier.staggeredCascade(5, stagger),
+                modifier = Modifier.staggeredCascade(6, stagger),
                 verticalArrangement = Arrangement.spacedBy(8.dp),
             ) {
                 SectionCaption("桌面组件与控制中心")
@@ -430,7 +501,7 @@ fun PoliciesScreen(
                 uiState.updateState is UpdateState.ReadyToInstall
 
             Column(
-                modifier = Modifier.staggeredCascade(6, stagger),
+                modifier = Modifier.staggeredCascade(7, stagger),
                 verticalArrangement = Arrangement.spacedBy(8.dp),
             ) {
                 SectionCaption("关于与更新")
@@ -510,9 +581,17 @@ fun PoliciesScreen(
     }
 }
 
+private fun formatBaselineCapturedTime(epochMs: Long): String =
+    runCatching {
+        SimpleDateFormat("MM-dd HH:mm", Locale.getDefault()).format(Date(epochMs))
+    }.getOrDefault("已采集")
+
 private fun buildFootnote(policy: PolicyConfig): String {
     if (!policy.enabled) return "自动治理已暂停，你仍可随时在应用页执行手动强杀或瘦身。"
     val parts = mutableListOf("切后台 ${policy.backgroundTimeoutMinutes} 分钟后调度")
+    if (policy.baselineAutoCleanEnabled && policy.baselineAppKeys.isNotEmpty()) {
+        parts += "基线外未分类自动回收（${policy.baselineAppKeys.size} 项保留）"
+    }
     if (policy.screenOffCleanupEnabled) {
         parts += if (policy.screenOffDelayMinutes == 0) "息屏立即清理" else "息屏 ${policy.screenOffDelayMinutes} 分钟后清理"
     }

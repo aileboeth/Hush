@@ -348,6 +348,8 @@ fun HushRoot(
                                     uiState = uiState,
                                     onUpdatePolicy = { cfg, imm -> store.updatePolicy(cfg, imm) },
                                     onRunRulesNow = { store.runRulesNow() },
+                                    onCaptureBootBaseline = { store.captureBootBaseline() },
+                                    onOpenBootBaselineEditor = { store.openBootBaselineEditor() },
                                     onOpenActivitySheet = { store.openActivitySheet() },
                                     onRestoreAllRestrictions = { store.restoreAllRestrictions() },
                                     onOpenActivation = { store.openActivationSheet() },
@@ -489,6 +491,7 @@ fun HushRoot(
                         store.saveCustomGroup(group, selectAfterSave = uiState.selectedAppKey == null)
                     },
                     onDeleteCustomGroup = { group -> store.deleteCustomGroup(group) },
+                    onSaveBootBaselineMembers = { keys -> store.saveBootBaselineMembers(keys) },
                 )
             }
         }

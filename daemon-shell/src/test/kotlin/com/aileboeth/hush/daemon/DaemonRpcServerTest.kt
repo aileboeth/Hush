@@ -46,7 +46,7 @@ class DaemonRpcServerTest {
             totalPssKb = if (userId == 999) 420_000L else 500_000L,
         )
         override fun forceStop(packageName: String, userId: Int) = true
-        override fun softTrim(packageName: String, userId: Int) = true
+        override fun softTrim(packageName: String, userId: Int, allowBackgroundKill: Boolean) = true
         override fun applyRestriction(packageName: String, restriction: AppRestriction, userId: Int) = true
         override fun readRestriction(packageName: String, userId: Int) = AppRestriction() to StandbyBucket.ACTIVE
         override fun listSecondaryUsers() = listOf(
@@ -190,7 +190,7 @@ class DaemonRpcServerTest {
                 runningPss.remove(packageName)
                 return true
             }
-            override fun softTrim(packageName: String, userId: Int): Boolean {
+            override fun softTrim(packageName: String, userId: Int, allowBackgroundKill: Boolean): Boolean {
                 val before = runningPss[packageName] ?: 0L
                 runningPss[packageName] = (before * 60) / 100
                 return true
