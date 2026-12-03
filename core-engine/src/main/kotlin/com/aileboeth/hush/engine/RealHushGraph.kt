@@ -23,6 +23,7 @@ class RealHushGraph(
         versionCode = versionCode,
         onDaemonReady = { port, token -> realGuard.attachSession(port, token) },
         onVerifyDaemonAlive = { realGuard.pingDaemon() },
+        onFastAttachDaemon = { port, token -> realGuard.attachSession(port, token, refreshFullSnapshot = false) },
     )
     override val isPreviewMode: Boolean = false
 }

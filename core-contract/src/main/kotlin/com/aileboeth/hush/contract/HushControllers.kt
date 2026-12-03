@@ -110,6 +110,14 @@ interface BootstrapController {
     suspend fun attachManualDaemon(port: Int, token: String): Result<Unit>
 
     /**
+     * Lightweight attach for background USB broadcast receivers: verifies auth, persists session,
+     * syncs config & core status/memory, and caches daemon diagnostics without blocking on heavy
+     * full-app sampling (`dumpsys meminfo -S`).
+     */
+    suspend fun attachManualDaemonFast(port: Int, token: String): Result<Unit> =
+        attachManualDaemon(port, token)
+
+    /**
      * Best-effort silent recovery when already paired and connected to Wi-Fi:
      * re-enables `adb_wifi_enabled` if `WRITE_SECURE_SETTINGS` was granted, discovers the local
      * wireless ADB connect port over mDNS, and relaunches `daemon-shell`.

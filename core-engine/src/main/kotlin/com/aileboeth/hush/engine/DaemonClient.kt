@@ -27,7 +27,9 @@ import java.nio.charset.StandardCharsets
  * by the daemon's idle timeout (`IDLE_TIMEOUT_MS`), preventing false disconnects when returning
  * to the app after >2 minutes in background.
  */
-class DaemonClient {
+class DaemonClient(
+    private val nanoTimeProvider: () -> Long = { System.nanoTime() },
+) {
     private val mutex = Mutex()
 
     @Volatile
@@ -35,6 +37,7 @@ class DaemonClient {
     private var socket: Socket? = null
     private var reader: BufferedReader? = null
     private var writer: BufferedWriter? = null
+    private var lastActiveNanos: Long = 0L
 
     val currentSession: DaemonSession?
         get() = session
@@ -61,6 +64,14 @@ class DaemonClient {
         withContext(Dispatchers.IO) {
             mutex.withLock {
                 val s = session ?: return@withLock Result.failure(IllegalStateException("守护进程未连接，请先激活"))
+
+                // Proactively recycle sockets that have sat idle near the server's 120s idle timeout,
+                // avoiding noisy 'Stale loopback socket' retries that crowd out diagnostic ring logs.
+                if (socket != null && lastActiveNanos > 0L &&
+                    (nanoTimeProvider() - lastActiveNanos) >= IDLE_REOPEN_THRESHOLD_NANOS
+                ) {
+                    closeLocked()
+                }
                 val hadOpenSocket = socket != null && socket?.isClosed == false
 
                 if (!hadOpenSocket) {
@@ -80,7 +91,7 @@ class DaemonClient {
                 val firstErr = firstAttempt.exceptionOrNull()!!
                 closeLocked()
 
-                // Transparent 1-shot retry when an already-open socket went stale (e.g. server idle timeout)
+                // Transparent 1-shot retry when an already-open socket went stale unexpectedly
                 if (hadOpenSocket && firstErr is IOException) {
                     HushLog.i("DaemonClient", "Stale loopback socket on '$method'; retrying once on port=${s.port}")
                     val retryOpen = runCatching { openAndAuthLocked(s.port, s.token) }
@@ -124,6 +135,7 @@ class DaemonClient {
             w.flush()
             val respLine = r.readLine() ?: throw IOException("守护进程已断开连接")
             val resp = MiniJson.parseObject(respLine)
+            lastActiveNanos = nanoTimeProvider()
             if (!resp.boolVal("ok")) {
                 throw IllegalStateException(resp.str("error", "守护进程返回错误"))
             }
@@ -153,6 +165,7 @@ class DaemonClient {
         socket = s
         writer = w
         reader = r
+        lastActiveNanos = nanoTimeProvider()
     }
 
     private fun closeLocked() {
@@ -160,11 +173,13 @@ class DaemonClient {
         socket = null
         reader = null
         writer = null
+        lastActiveNanos = 0L
     }
 
     companion object {
         private const val CONNECT_TIMEOUT_MS = 3_000
         private const val READ_TIMEOUT_MS = 30_000
+        internal const val IDLE_REOPEN_THRESHOLD_NANOS = 110_000_000_000L
 
         internal fun friendlyError(err: Throwable, port: Int): Throwable {
             val msg = err.message.orEmpty()

@@ -104,7 +104,7 @@ class HushConfigStore(context: Context) {
         private const val KEY_SESSION_PORT = "daemon_session_port"
         private const val KEY_SESSION_TOKEN = "daemon_session_token"
         const val MAX_PERSISTED_LOGS = 200
-        const val MAX_CACHED_DAEMON_DIAG = 180
+        const val MAX_CACHED_DAEMON_DIAG = 240
     }
 }
 

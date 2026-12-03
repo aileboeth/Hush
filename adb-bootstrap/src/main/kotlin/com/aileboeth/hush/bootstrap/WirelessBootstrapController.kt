@@ -41,6 +41,7 @@ class WirelessBootstrapController(
     private val versionCode: Int,
     private val onDaemonReady: suspend (port: Int, token: String) -> Result<Unit>,
     private val onVerifyDaemonAlive: suspend () -> Boolean = { true },
+    private val onFastAttachDaemon: suspend (port: Int, token: String) -> Result<Unit> = onDaemonReady,
 ) : BootstrapController {
 
     private val appContext = context.applicationContext
@@ -431,6 +432,19 @@ class WirelessBootstrapController(
         val resolvedPort = if (port > 0) port else manualPort
         val resolvedToken = token.ifBlank { manualToken }
         return onDaemonReady(resolvedPort, resolvedToken).onSuccess {
+            _state.value = BootstrapState.Ready(
+                port = resolvedPort,
+                suggestDisableWirelessDebug = false,
+            )
+        }.onFailure { err ->
+            _state.value = BootstrapState.Error("手动连接失败：${err.message}")
+        }
+    }
+
+    override suspend fun attachManualDaemonFast(port: Int, token: String): Result<Unit> {
+        val resolvedPort = if (port > 0) port else manualPort
+        val resolvedToken = token.ifBlank { manualToken }
+        return onFastAttachDaemon(resolvedPort, resolvedToken).onSuccess {
             _state.value = BootstrapState.Ready(
                 port = resolvedPort,
                 suggestDisableWirelessDebug = false,

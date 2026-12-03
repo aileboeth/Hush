@@ -49,6 +49,8 @@ class RealGuardController(
     private var configSnapshot: AppConfigSnapshot = store.loadConfig()
     private val labelCache = ConcurrentHashMap<String, String>()
     private val cloneTargetsCache = LinkedHashSet<AppTarget>()
+    @Volatile
+    private var lastDaemonDiagSyncMs: Long = 0L
 
     private val _daemonStatus = MutableStateFlow<DaemonStatus>(DaemonStatus.Disconnected)
     override val daemonStatus: StateFlow<DaemonStatus> = _daemonStatus.asStateFlow()
@@ -75,7 +77,11 @@ class RealGuardController(
         seedCloneCacheFromConfig()
     }
 
-    suspend fun attachSession(port: Int, token: String): Result<Unit> {
+    suspend fun attachSession(
+        port: Int,
+        token: String,
+        refreshFullSnapshot: Boolean = true,
+    ): Result<Unit> {
         _daemonStatus.value = DaemonStatus.Connecting
         val conn = client.connect(port, token)
         if (conn.isFailure) {
@@ -89,7 +95,45 @@ class RealGuardController(
             _secondaryUsers.value = emptyList()
             return syncRes
         }
+        syncDaemonDiagnosticsCache(force = true)
+        if (!refreshFullSnapshot) {
+            return refreshLightweightStatusAndMemory()
+        }
         return refreshSnapshot()
+    }
+
+    private suspend fun refreshLightweightStatusAndMemory(): Result<Unit> {
+        val statusRes = client.call(HushProtocol.METHOD_STATUS)
+        if (statusRes.isFailure) {
+            _daemonStatus.value = DaemonStatus.Disconnected
+            _secondaryUsers.value = emptyList()
+            return statusRes.map { }
+        }
+        applyDaemonStatus(statusRes.getOrThrow())
+
+        val memRes = client.call(HushProtocol.METHOD_MEMORY)
+        if (memRes.isFailure && client.currentSession == null) {
+            _daemonStatus.value = DaemonStatus.Disconnected
+            _secondaryUsers.value = emptyList()
+            return memRes.map { }
+        }
+        memRes.onSuccess { resp ->
+            resp.obj("data")?.let { _memoryOverview.value = HushProtocol.decodeMemory(it) }
+        }
+        return Result.success(Unit)
+    }
+
+    private fun applyDaemonStatus(resp: Map<String, Any?>) {
+        val statusData = resp.obj("data").orEmpty()
+        _daemonStatus.value = DaemonStatus.Running(
+            pid = statusData.intVal("pid"),
+            uid = statusData.intVal("uid"),
+            versionCode = statusData.intVal("versionCode"),
+            startedAtMs = statusData.longVal("startedAtMs"),
+            port = statusData.intVal("port"),
+            todayCleanupCount = statusData.intVal("todayCleanupCount"),
+            todayFreedKb = statusData.longVal("todayFreedKb"),
+        )
     }
 
     /** Lightweight loopback `ping` probe used by bootstrapper liveness verification & concurrent dedup. */
@@ -124,16 +168,7 @@ class RealGuardController(
             return handleSnapshotDisconnect(user0Installed, statusRes.exceptionOrNull()!!)
         }
 
-        val statusData = statusRes.getOrThrow().obj("data").orEmpty()
-        _daemonStatus.value = DaemonStatus.Running(
-            pid = statusData.intVal("pid"),
-            uid = statusData.intVal("uid"),
-            versionCode = statusData.intVal("versionCode"),
-            startedAtMs = statusData.longVal("startedAtMs"),
-            port = statusData.intVal("port"),
-            todayCleanupCount = statusData.intVal("todayCleanupCount"),
-            todayFreedKb = statusData.longVal("todayFreedKb"),
-        )
+        applyDaemonStatus(statusRes.getOrThrow())
 
         val memRes = client.call(HushProtocol.METHOD_MEMORY)
         if (memRes.isFailure && client.currentSession == null) {
@@ -211,6 +246,11 @@ class RealGuardController(
             val users = resp.obj("data")?.listOfObj("users").orEmpty()
                 .map(HushProtocol::decodeSecondaryUser)
             _secondaryUsers.value = users
+        }
+
+        syncDaemonDiagnosticsCache(force = false)
+        if (client.currentSession == null) {
+            return handleSnapshotDisconnect(user0Installed, IllegalStateException("守护进程连接已中断"))
         }
 
         return Result.success(Unit)
@@ -503,19 +543,8 @@ class RealGuardController(
 
     override suspend fun fetchDiagnostics(): Result<List<DiagnosticLogEntry>> {
         val local = HushLog.snapshot()
-        val liveDaemonEntries = if (client.currentSession != null) {
-            client.call(HushProtocol.METHOD_GET_DIAGNOSTICS).getOrNull()
-                ?.obj("data")?.listOfObj("entries").orEmpty()
-                .map(HushProtocol::decodeDiagnosticEntry)
-        } else {
-            null
-        }
-        val daemonEntries = if (liveDaemonEntries != null && liveDaemonEntries.isNotEmpty()) {
-            store.saveCachedDaemonDiagnostics(liveDaemonEntries)
-            liveDaemonEntries
-        } else {
-            store.loadCachedDaemonDiagnostics()
-        }
+        val daemonEntries = syncDaemonDiagnosticsCache(force = true)
+            ?: store.loadCachedDaemonDiagnostics()
         val merged = (local + daemonEntries).sortedBy { it.timestampMs }
         return Result.success(merged)
     }
@@ -523,10 +552,34 @@ class RealGuardController(
     override suspend fun clearDiagnostics(): Result<Unit> {
         HushLog.clear()
         store.clearCachedDaemonDiagnostics()
+        lastDaemonDiagSyncMs = 0L
         if (client.currentSession != null) {
             client.call(HushProtocol.METHOD_CLEAR_DIAGNOSTICS)
         }
         return Result.success(Unit)
+    }
+
+    private suspend fun syncDaemonDiagnosticsCache(force: Boolean): List<DiagnosticLogEntry>? {
+        if (client.currentSession == null) return null
+        val now = System.currentTimeMillis()
+        if (!force && lastDaemonDiagSyncMs > 0L && now - lastDaemonDiagSyncMs < DAEMON_DIAG_SYNC_INTERVAL_MS) {
+            return null
+        }
+        val res = client.call(HushProtocol.METHOD_GET_DIAGNOSTICS)
+        if (res.isFailure) return null
+        val incoming = res.getOrNull()
+            ?.obj("data")?.listOfObj("entries").orEmpty()
+            .map(HushProtocol::decodeDiagnosticEntry)
+        lastDaemonDiagSyncMs = System.currentTimeMillis()
+        val existing = store.loadCachedDaemonDiagnostics()
+        if (incoming.isEmpty()) return existing
+        val merged = mergeDiagnosticLogs(
+            incoming = incoming,
+            existing = existing,
+            maxEntries = HushConfigStore.MAX_CACHED_DAEMON_DIAG,
+        )
+        store.saveCachedDaemonDiagnostics(merged)
+        return merged
     }
 
     override suspend fun stopDaemon(): Result<Unit> {
@@ -655,6 +708,37 @@ class RealGuardController(
     }
 
     companion object {
+        private const val DAEMON_DIAG_SYNC_INTERVAL_MS = 60_000L
+
+        /**
+         * Merges fresh daemon diagnostic entries with locally cached entries so offline exports
+         * retain pre-disconnect daemon logs even if `/data/local/tmp/hush_daemon.log` was cleared.
+         */
+        internal fun mergeDiagnosticLogs(
+            incoming: List<DiagnosticLogEntry>,
+            existing: List<DiagnosticLogEntry>,
+            maxEntries: Int = HushConfigStore.MAX_CACHED_DAEMON_DIAG,
+        ): List<DiagnosticLogEntry> {
+            if (incoming.isEmpty()) return existing.takeLast(maxEntries)
+            data class DiagKey(
+                val timestampMs: Long,
+                val level: String,
+                val source: String,
+                val tag: String,
+                val message: String,
+            )
+            val merged = LinkedHashMap<DiagKey, DiagnosticLogEntry>(incoming.size + existing.size)
+            for (e in existing) {
+                merged[DiagKey(e.timestampMs, e.level, e.source, e.tag, e.message)] = e
+            }
+            for (e in incoming) {
+                merged[DiagKey(e.timestampMs, e.level, e.source, e.tag, e.message)] = e
+            }
+            return merged.values
+                .sortedBy { it.timestampMs }
+                .takeLast(maxEntries)
+        }
+
         /**
          * Merges fresh daemon cleanup events with locally persisted history so records survive
          * daemon restarts, disconnects, and app relaunches without duplicates.

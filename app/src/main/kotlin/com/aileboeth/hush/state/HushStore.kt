@@ -272,7 +272,11 @@ class HushStore(
         initialAutoConnectDone = true
         scope.launch {
             _uiState.update { it.copy(isReconnecting = true) }
-            val result = guard.reconnect()
+            val result = if (guard.daemonStatus.value is DaemonStatus.Running) {
+                Result.success(Unit)
+            } else {
+                guard.reconnect()
+            }
             if (result.isFailure) {
                 val recovered = trySilentWifiAutoRecover()
                 if (!recovered) {
@@ -1095,7 +1099,7 @@ class HushStore(
             return false
         }
         setUserStopped(false)
-        val res = bootstrap.attachManualDaemon(port, token)
+        val res = bootstrap.attachManualDaemonFast(port, token)
         return res.fold(
             onSuccess = {
                 HushLog.i("UsbAttach", "Attached USB-launched daemon on loopback port=$port")
@@ -1103,6 +1107,10 @@ class HushStore(
                 pushWidgetsFromGuard(statusHint = null)
                 if (isForegrounded) {
                     notify("已通过 USB 自动恢复后台守护")
+                }
+                // Run full app/log snapshot asynchronously on app scope so BroadcastReceiver finishes in <1s
+                scope.launch {
+                    guard.refreshSnapshot()
                 }
                 true
             },

@@ -3,6 +3,7 @@ package com.aileboeth.hush.engine
 import com.aileboeth.hush.contract.CleanupAction
 import com.aileboeth.hush.contract.CleanupEvent
 import com.aileboeth.hush.contract.CleanupTrigger
+import com.aileboeth.hush.contract.DiagnosticLogEntry
 import org.junit.Assert.assertEquals
 import org.junit.Test
 
@@ -81,5 +82,35 @@ class RealGuardControllerLogMergeTest {
         val merged = RealGuardController.mergeCleanupLogs(emptyList(), persisted)
         assertEquals(1, merged.size)
         assertEquals("阅读", merged[0].appLabel)
+    }
+
+    @Test
+    fun mergesAndDeduplicatesDaemonDiagnosticLogsChronologically() {
+        val existing = listOf(
+            DiagnosticLogEntry(1_000L, "I", "daemon", "DaemonMain", "Daemon ready port=10001"),
+            DiagnosticLogEntry(2_000L, "I", "daemon", "Policy", "Force-stopped com.example.a"),
+        )
+        val incoming = listOf(
+            DiagnosticLogEntry(2_000L, "I", "daemon", "Policy", "Force-stopped com.example.a"),
+            DiagnosticLogEntry(3_000L, "I", "daemon", "DaemonMain", "Daemon ready port=20002"),
+            DiagnosticLogEntry(4_000L, "W", "daemon", "Bridge", "Shell timeout"),
+        )
+
+        val merged = RealGuardController.mergeDiagnosticLogs(incoming, existing, maxEntries = 3)
+        assertEquals(3, merged.size)
+        assertEquals(2_000L, merged[0].timestampMs)
+        assertEquals(3_000L, merged[1].timestampMs)
+        assertEquals(4_000L, merged[2].timestampMs)
+    }
+
+    @Test
+    fun retainsCachedDaemonDiagnosticsWhenIncomingIsEmpty() {
+        val existing = listOf(
+            DiagnosticLogEntry(1_000L, "I", "daemon", "DaemonMain", "Daemon ready port=10001"),
+            DiagnosticLogEntry(2_000L, "I", "daemon", "Policy", "Force-stopped com.example.a"),
+        )
+        val merged = RealGuardController.mergeDiagnosticLogs(emptyList(), existing, maxEntries = 10)
+        assertEquals(2, merged.size)
+        assertEquals(2_000L, merged[1].timestampMs)
     }
 }
